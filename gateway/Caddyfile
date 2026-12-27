@@ -1,0 +1,36 @@
+# The only way into Grist from outside. Every request must pass Authelia first.
+# TLS ends at your own reverse proxy or at Cloudflare, so this listens on HTTP.
+{
+	admin off
+	auto_https off
+	servers {
+		# Take the visitor's address from the proxy in front
+		trusted_proxies static private_ranges
+	}
+}
+
+:8484 {
+	route {
+		# Grist trusts this header, so never accept it from a visitor
+		request_header -Remote-*
+
+		@login path /authelia /authelia/*
+		reverse_proxy @login authelia:9091 {
+			header_up Host {$GRIST_DOMAIN}
+			header_up X-Forwarded-Host {$GRIST_DOMAIN}
+			header_up X-Forwarded-Proto https
+		}
+
+		forward_auth authelia:9091 {
+			uri /authelia/api/authz/forward-auth
+			header_up X-Forwarded-Host {$GRIST_DOMAIN}
+			header_up X-Forwarded-Proto https
+			copy_headers Remote-Email
+		}
+		reverse_proxy grist:8484 {
+			header_up Host {$GRIST_DOMAIN}
+			header_up X-Forwarded-Host {$GRIST_DOMAIN}
+			header_up X-Forwarded-Proto https
+		}
+	}
+}

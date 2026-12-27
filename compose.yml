@@ -1,4 +1,4 @@
-# Grist + Maxun. Settings come from .env, which "./databench setup" manages.
+# Grist, Maxun, and a login in front of Grist. Settings come from .env, which "./databench setup" manages.
 # For local changes, use compose.override.yml: it's loaded too, and ignored by git.
 # The Maxun services follow https://github.com/getmaxun/maxun/blob/master/docker-compose.yml
 name: databench
@@ -10,24 +10,88 @@ x-defaults: &defaults
     options: {max-size: 10m, max-file: "3"}
 
 services:
+  # --- Grist and its login ---
+
+  # Your reverse proxy or the tunnel connects here
+  gateway:
+    <<: *defaults
+    image: caddy:${CADDY_TAG:-2}
+    ports:
+      - "8484:8484"
+    volumes:
+      - ./gateway/Caddyfile:/etc/caddy/Caddyfile:ro
+    environment:
+      GRIST_DOMAIN: ${GRIST_DOMAIN:?run ./databench setup}
+    labels: &config-label
+      # Recreates the container when a file in gateway/ changes
+      databench.config: ${GATEWAY_CONFIG_HASH:-}
+    networks: [edge, grist]
+    depends_on: [authelia, grist]
+
+  authelia:
+    <<: *defaults
+    image: authelia/authelia:${AUTHELIA_TAG:-4}
+    volumes:
+      - ./gateway/authelia.yml:/etc/authelia.yml:ro
+      - ${DATA_DIR:-/var/lib/databench}/authelia:/data
+    environment:
+      X_AUTHELIA_CONFIG: /etc/authelia.yml
+      X_AUTHELIA_CONFIG_FILTERS: template
+      GRIST_DOMAIN: ${GRIST_DOMAIN}
+      LOGIN_POLICY: ${LOGIN_POLICY:-one_factor}
+      SMTP_ADDRESS: ${SMTP_ADDRESS:-}
+      SMTP_USERNAME: ${SMTP_USERNAME:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_SENDER: ${SMTP_SENDER:-}
+      AUTHELIA_SESSION_SECRET: ${AUTHELIA_SESSION_SECRET:?run ./databench setup}
+      AUTHELIA_STORAGE_ENCRYPTION_KEY: ${AUTHELIA_STORAGE_KEY:?run ./databench setup}
+      AUTHELIA_IDENTITY_VALIDATION_RESET_PASSWORD_JWT_SECRET: ${AUTHELIA_JWT_SECRET:?run ./databench setup}
+    labels: *config-label
+    networks: [grist]
+
+  # Only runs when CLOUDFLARE_TUNNEL_TOKEN is set. It can reach the gateway but
+  # not Grist, so a wrong setting at Cloudflare can't skip the login.
+  tunnel:
+    <<: *defaults
+    image: cloudflare/cloudflared:${CLOUDFLARED_TAG:-latest}
+    profiles: [tunnel]
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:-}
+    networks: [edge]
+    depends_on: [gateway]
+
   grist:
     <<: *defaults
     image: gristlabs/grist:${GRIST_TAG:-stable}
     ports:
-      - "8484:8484"
+      # For the sync script on this VM only. Never publish this wider: whoever
+      # reaches it directly can claim to be any user.
+      - "127.0.0.1:8485:8484"
     volumes:
       - ${DATA_DIR:-/var/lib/databench}/grist:/persist
     environment:
-      APP_HOME_URL: http://${DATABENCH_HOST:?run ./databench setup}:8484
+      APP_HOME_URL: https://${GRIST_DOMAIN}
       GRIST_DEFAULT_EMAIL: ${GRIST_EMAIL:?run ./databench setup}
       GRIST_SESSION_SECRET: ${GRIST_SESSION_SECRET:?run ./databench setup}
       GRIST_IN_SERVICE: "true"
+      # The gateway tells Grist who is signed in, on every request
+      GRIST_LOGIN_SYSTEM_TYPE: forward-auth
+      GRIST_FORWARD_AUTH_HEADER: Remote-Email
+      GRIST_FORWARD_AUTH_LOGOUT_PATH: /authelia/logout
+      GRIST_IGNORE_SESSION: "true"
+      GRIST_FORCE_LOGIN: "true"
+      # Formulas are Python code, so keep other people's away from the server
+      GRIST_SANDBOX_FLAVOR: gvisor
+    networks: [grist]
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://localhost:8484/status"]
       interval: 10s
       timeout: 5s
       retries: 12
       start_period: 30s
+
+  # --- Maxun ---
 
   postgres:
     <<: *defaults
@@ -89,7 +153,7 @@ services:
     environment:
       NODE_ENV: production
       BACKEND_PORT: "8080"
-      BACKEND_URL: http://${DATABENCH_HOST}:8080
+      BACKEND_URL: http://${DATABENCH_HOST:?run ./databench setup}:8080
       VITE_BACKEND_URL: http://${DATABENCH_HOST}:8080
       PUBLIC_URL: http://${DATABENCH_HOST}:5173
       VITE_PUBLIC_URL: http://${DATABENCH_HOST}:5173
@@ -142,3 +206,8 @@ services:
       VITE_BACKEND_URL: http://${DATABENCH_HOST}:8080
     depends_on:
       - backend
+
+networks:
+  edge:
+  grist:
+  # Everything of Maxun stays on the default network, apart from Grist
