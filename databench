@@ -1,0 +1,478 @@
+#!/usr/bin/env bash
+# databench: set up and look after Grist, Maxun and the sync between them.
+#
+#   databench setup            install or repair everything, and apply changes to .env
+#   databench connect          enter the API keys and turn on the scheduled sync
+#   databench update           get the newest version of this repo and apply it
+#   databench upgrade          back up, then update Grist and Maxun themselves
+#   databench status           show services, versions and the last sync
+#   databench sync [options]   sync now; options go to maxun2grist.py (try --help)
+#   databench logs [service]   follow logs; "logs sync" shows the sync's log
+#   databench backup           save all data, settings and secrets to one file
+#   databench restore FILE     put a backup back
+#   databench compose ...      run docker compose with this setup
+#
+# Every command is safe to run again. Settings live in .env next to this script.
+set -euo pipefail
+
+SELF=$(readlink -f "${BASH_SOURCE[0]}")
+REPO=$(dirname "$SELF")
+ENV_FILE=$REPO/.env
+SYNC_ENV=/etc/maxun2grist.env
+# Setting, service and default tag of each versioned component, as in compose.yml
+COMPONENTS="GRIST_TAG grist stable
+MAXUN_BACKEND_TAG backend latest
+MAXUN_FRONTEND_TAG frontend latest
+MAXUN_BROWSER_TAG browser latest"
+
+say()  { printf '\n==> %s\n' "$*"; }
+info() { printf '    %s\n' "$*"; }
+warn() { printf '    WARNING: %s\n' "$*" >&2; }
+die()  { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+interactive() { [ -t 0 ] && [ -t 1 ]; }
+
+need_root() {
+  [ "$EUID" -eq 0 ] && return
+  command -v sudo >/dev/null || die "Run this as root, or install sudo"
+  exec sudo "$SELF" "$@"
+}
+
+# ---------- .env ----------
+
+get() {  # get KEY [DEFAULT]
+  local value=
+  [ -f "$ENV_FILE" ] && value=$(sed -n "s/^$1=//p" "$ENV_FILE" | tail -n 1 | sed 's/[[:space:]]*$//')
+  printf '%s' "${value:-${2:-}}"
+}
+
+put() {  # put KEY VALUE; keeps the file's owner and permissions
+  local content
+  content=$(KEY=$1 VALUE=$2 awk '
+    index($0, ENVIRON["KEY"] "=") == 1 { if (!done) print ENVIRON["KEY"] "=" ENVIRON["VALUE"]; done = 1; next }
+    { print }
+    END { if (!done) print ENVIRON["KEY"] "=" ENVIRON["VALUE"] }' "$ENV_FILE")
+  printf '%s\n' "$content" > "$ENV_FILE"
+}
+
+plain() {  # refuse values that Compose or systemd would read differently
+  [[ $1 =~ ^[A-Za-z0-9._:/@+=*,\ -]*$ ]]
+}
+
+ask() {  # ask KEY QUESTION [DEFAULT]
+  local answer
+  interactive || die "$1 is empty. Fill it in in $ENV_FILE, then run this again"
+  while true; do
+    read -rp "    $2${3:+ [$3]}: " answer || die "Cancelled"
+    answer=${answer:-${3:-}}
+    if [ -n "$answer" ] && plain "$answer" && [[ $answer != *" "* ]]; then break; fi
+    info "Please enter a value without spaces, quotes or dollar signs."
+  done
+  put "$1" "$answer"
+}
+
+prepare_env() {
+  say "Checking settings in $ENV_FILE"
+  if [ ! -f "$ENV_FILE" ]; then
+    # Secrets for data that already exists can't be made up again
+    if [ -d "$(get DATA_DIR /var/lib/databench)/postgres" ]; then
+      die "There is existing data in /var/lib/databench but no .env with its secrets.
+Put the old .env back, or move that folder away to start from scratch"
+    fi
+    install -m 600 "$REPO/.env.example" "$ENV_FILE"
+    info "Created .env"
+  fi
+  chown --reference="$REPO" "$ENV_FILE"
+  chmod 600 "$ENV_FILE"
+
+  # Settings that a newer version of the repo added
+  local key
+  while read -r key; do
+    grep -q "^$key=" "$ENV_FILE" || { put "$key" ""; info "Added new setting $key"; }
+  done < <(sed -n 's/^\([A-Z_]*\)=.*/\1/p' "$REPO/.env.example")
+
+  local address
+  address=$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' || true)
+  [ -n "$(get DATABENCH_HOST)" ] || ask DATABENCH_HOST "This VM's address, as typed in your browser" "$address"
+  [[ $(get DATABENCH_HOST) =~ ^[A-Za-z0-9.-]+$ ]] || die "DATABENCH_HOST must be only an IP or hostname, without http:// or a port"
+  [ -n "$(get GRIST_EMAIL)" ] || ask GRIST_EMAIL "Your email, used as your Grist user name"
+
+  for key in GRIST_SESSION_SECRET MAXUN_JWT_SECRET MAXUN_SESSION_SECRET MAXUN_ENCRYPTION_KEY \
+             MAXUN_DB_PASSWORD MAXUN_MINIO_PASSWORD MAXUN_BROWSER_TOKEN; do
+    [ -n "$(get "$key")" ] || { put "$key" "$(openssl rand -hex 32)"; info "Generated $key"; }
+  done
+  while IFS='=' read -r key value; do
+    plain "$value" || die "$key in .env contains quotes, dollar signs or other special characters. Use a plain value"
+  done < <(grep '^[A-Z_]*=' "$ENV_FILE")
+}
+
+# ---------- Setup ----------
+
+check_os() {
+  # shellcheck source=/dev/null
+  . /etc/os-release
+  case $ID in
+    ubuntu|debian) ;;
+    *) die "This needs Ubuntu or Debian, found ${PRETTY_NAME:-$ID}" ;;
+  esac
+}
+
+install_packages() {
+  say "Checking packages"
+  export DEBIAN_FRONTEND=noninteractive
+  local missing=() pkg
+  for pkg in ca-certificates curl git iproute2 openssl python3 tzdata; do
+    [ "$(dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null)" = "install ok installed" ] || missing+=("$pkg")
+  done
+  if [ ${#missing[@]} -gt 0 ]; then
+    info "Installing ${missing[*]}"
+    apt-get update -qq
+    apt-get install -yqq "${missing[@]}" >/dev/null
+  fi
+
+  if ! command -v docker >/dev/null; then
+    info "Installing Docker from docker.com"
+    install -d -m 755 /etc/apt/keyrings
+    curl -fsSL "https://download.docker.com/linux/$ID/gpg" -o /etc/apt/keyrings/docker.asc
+    chmod 644 /etc/apt/keyrings/docker.asc
+    cat > /etc/apt/sources.list.d/docker.sources <<EOF
+Types: deb
+URIs: https://download.docker.com/linux/$ID
+Suites: $VERSION_CODENAME
+Components: stable
+Architectures: $(dpkg --print-architecture)
+Signed-By: /etc/apt/keyrings/docker.asc
+EOF
+    apt-get update -qq
+    apt-get install -yqq docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin >/dev/null
+  fi
+  docker compose version >/dev/null 2>&1 ||
+    die "Docker is installed without Compose v2. Install docker-compose-plugin (or docker-compose-v2 on Ubuntu's own Docker)"
+  docker info >/dev/null 2>&1 || systemctl enable --now --quiet docker
+}
+
+compose() { docker compose --project-directory "$REPO" "$@"; }
+
+start_services() {
+  say "Starting Grist and Maxun"
+  local data; data=$(get DATA_DIR /var/lib/databench)
+  [ -d "$data" ] || info "The first time downloads about 2 GB, so this can take a while."
+  install -d -m 700 "$data"
+  if ! compose up -d --quiet-pull --remove-orphans --wait --wait-timeout 300; then
+    compose ps -a
+    die "Some services didn't start. If the reason isn't shown above, look at: databench logs"
+  fi
+}
+
+install_sync() {
+  say "Installing the sync"
+  install -m 755 "$REPO/scripts/maxun2grist.py" /usr/local/bin/maxun2grist.py
+  ln -sfn "$SELF" /usr/local/bin/databench
+  printf '#!/bin/sh\nexec databench sync "$@"\n' > /usr/local/bin/m2g
+  chmod 755 /usr/local/bin/m2g
+
+  local tmp; tmp=$(mktemp)
+  cat > "$tmp" <<EOF
+# Written by "databench setup" from $ENV_FILE. Edit that file instead.
+GRIST_URL=http://localhost:8484
+GRIST_API_KEY=$(get GRIST_API_KEY)
+GRIST_CONTROL_DOC=$(get GRIST_CONTROL_DOC)
+MAXUN_URL=http://localhost:8080
+MAXUN_API_KEY=$(get MAXUN_API_KEY)
+EOF
+  install -m 600 "$tmp" "$SYNC_ENV"
+  rm -f "$tmp"
+
+  local schedule; schedule=$(get SYNC_SCHEDULE '*:20')
+  systemd-analyze calendar "$schedule" >/dev/null 2>&1 || die "SYNC_SCHEDULE '$schedule' isn't a valid systemd time"
+  install -m 644 "$REPO/systemd/maxun2grist.service" /etc/systemd/system/
+  sed "s|@SYNC_SCHEDULE@|$schedule|" "$REPO/systemd/maxun2grist.timer" > /etc/systemd/system/maxun2grist.timer
+  systemctl daemon-reload
+  if connected; then
+    systemctl enable --quiet maxun2grist.timer
+    systemctl restart maxun2grist.timer
+    info "Scheduled sync is on ($schedule)"
+  fi
+}
+
+show_urls() {
+  local host; host=$(get DATABENCH_HOST)
+  info "Grist: http://$host:8484"
+  info "Maxun: http://$host:5173"
+}
+
+cmd_setup() {
+  need_root setup "$@"
+  check_os
+  install_packages
+  prepare_env
+  start_services
+  install_sync
+  if ! connected; then
+    if interactive; then
+      cmd_connect
+    else
+      say "Services are running. To finish, run: databench connect"
+      show_urls
+    fi
+    return
+  fi
+  say "Everything is set up"
+  show_urls
+}
+
+# ---------- Connecting Grist and Maxun ----------
+
+connected() { [ -n "$(get GRIST_API_KEY)" ] && [ -n "$(get MAXUN_API_KEY)" ] && [ -n "$(get GRIST_CONTROL_DOC)" ]; }
+
+# The header goes through stdin, so keys never show up in the process list
+grist_api() {  # grist_api KEY PATH [curl options]
+  local key=$1 path=$2; shift 2
+  printf 'Authorization: Bearer %s' "$key" | curl -fsS -m 30 -H @- "$@" "http://localhost:8484/api/$path"
+}
+maxun_api() { printf 'x-api-key: %s' "$1" | curl -fsS -m 30 -H @- "http://localhost:8080/api/$2"; }
+check_grist() { grist_api "$1" profile/user >/dev/null 2>&1; }
+check_maxun() { maxun_api "$1" robots >/dev/null 2>&1; }
+
+ask_key() {  # ask_key KEY CHECK_FUNCTION
+  local value
+  value=$(get "$1")
+  if [ -n "$value" ] && "$2" "$value"; then info "The saved key works"; return; fi
+  [ -z "$value" ] || warn "The saved key was refused"
+  interactive || die "Put a working $1 in $ENV_FILE, then run this again"
+  while true; do
+    read -rsp "    Paste the key (it stays hidden), or press Enter to do this later: " value || value=
+    echo
+    [ -n "$value" ] || { info "Run this when you're ready: databench connect"; exit 0; }
+    if plain "$value" && "$2" "$value"; then break; fi
+    info "That key was refused. Try again."
+  done
+  put "$1" "$value"
+  info "The key works"
+}
+
+control_doc() {
+  local key id space
+  key=$(get GRIST_API_KEY) id=$(get GRIST_CONTROL_DOC)
+  if [ -n "$id" ]; then
+    grist_api "$key" "docs/$id" >/dev/null || die "Can't open the document in GRIST_CONTROL_DOC. Correct it, or empty it in .env to create a new one"
+    return
+  fi
+  # Use an existing "Research hub", else create one. Org 0 is your personal area
+  local spaces
+  spaces=$(grist_api "$key" orgs/0/workspaces) || die "Couldn't list your Grist documents"
+  read -r space id < <(python3 -c '
+import json, sys
+spaces = [w for w in json.load(sys.stdin) if not w.get("isSupportWorkspace")]
+docs = [d["id"] for w in spaces for d in w["docs"] if d["name"] == "Research hub"]
+print(spaces[0]["id"] if spaces else "", docs[0] if docs else "")' <<< "$spaces") || true
+  if [ -n "$id" ]; then
+    info "Using the existing document Research hub"
+  else
+    [ -n "$space" ] || die "Grist has no workspace to create the Research hub document in"
+    id=$(grist_api "$key" "workspaces/$space/docs" -H 'Content-Type: application/json' -d '{"name": "Research hub"}' |
+      python3 -c 'import json, sys; print(json.load(sys.stdin))')
+    info "Created the document Research hub"
+  fi
+  put GRIST_CONTROL_DOC "$id"
+}
+
+cmd_connect() {
+  need_root connect "$@"
+  [ -f "$ENV_FILE" ] || die "Run this first: ./databench setup"
+  local host; host=$(get DATABENCH_HOST)
+  say "Connect Grist"
+  info "Open http://$host:8484 and click Sign in."
+  info "Then: profile menu > Profile Settings > API Key > Create"
+  ask_key GRIST_API_KEY check_grist
+  say "Connect Maxun"
+  info "Open http://$host:5173 and register an account."
+  info "Then: API Key in the menu > generate one"
+  ask_key MAXUN_API_KEY check_maxun
+  say "Preparing the Sync table"
+  control_doc
+  install_sync
+  run_sync --init | sed 's/^/    /'
+  say "Everything is set up"
+  show_urls
+  info "Next: docs/playbook.md explains how to start a project"
+}
+
+# ---------- Daily use ----------
+
+run_sync() (
+  set -a
+  # shellcheck source=/dev/null
+  . "$SYNC_ENV"
+  exec python3 /usr/local/bin/maxun2grist.py "$@"
+)
+
+cmd_sync() {
+  need_root sync "$@"
+  connected || die "Run this first: databench connect"
+  run_sync "$@"
+}
+
+cmd_status() {
+  need_root status
+  [ -f "$ENV_FILE" ] || die "Not set up yet. Run: ./databench setup"
+  say "Services"
+  compose ps -a --format 'table {{.Service}}\t{{.Status}}\t{{.Image}}'
+  say "Sync"
+  if connected; then
+    info "Next run:    $(systemctl list-timers --all --no-pager --legend=no maxun2grist.timer | awk '{print $2, $3, $4}')"
+    info "Last result: $(systemctl show -p Result --value maxun2grist.service)"
+    journalctl -u maxun2grist.service -n 5 --no-pager -o cat 2>/dev/null | sed 's/^/    /' || true
+  else
+    info "Not connected yet. Run: databench connect"
+  fi
+  say "Storage"
+  info "Data:    $(du -sh "$(get DATA_DIR /var/lib/databench)" 2>/dev/null | cut -f1)"
+  info "Backups: $(find "$(get BACKUP_DIR /var/backups/databench)" -name 'databench-*.tar.gz' 2>/dev/null | wc -l)"
+  say "Addresses"
+  show_urls
+}
+
+cmd_logs() {
+  need_root logs "$@"
+  if [ "${1:-}" = sync ]; then exec journalctl -u maxun2grist.service -n 100 -f; fi
+  compose logs --tail 100 -f "$@"
+}
+
+# ---------- Updating ----------
+
+cmd_update() {
+  # Pull as the owner of the clone, so their GitHub access is used
+  local owner; owner=$(stat -c %U "$REPO")
+  local git=(git -C "$REPO")
+  if [ "$EUID" -eq 0 ] && [ "$owner" != root ]; then git=(runuser -u "$owner" -- env HOME="$(getent passwd "$owner" | cut -d: -f6)" git -C "$REPO"); fi
+  say "Getting the newest version of this repo"
+  "${git[@]}" pull --ff-only || die "Couldn't pull. If you changed files here, commit or stash them first"
+  exec "$SELF" setup   # start over with the new version of this script
+}
+
+cmd_upgrade() {
+  need_root upgrade "$@"
+  [ -f "$ENV_FILE" ] || die "Run this first: ./databench setup"
+  local key default tag
+  say "Downloading the newest component versions"
+  while read -r key _ default; do
+    tag=$(get "$key" "$default")
+    [ "$tag" = "$default" ] || info "$key is set to $tag in .env"
+  done <<< "$COMPONENTS"
+  compose pull --quiet
+  if [ "$(wanted_images)" = "$(running_images)" ]; then
+    info "Everything is already up to date"
+    return
+  fi
+  # Containers still run the old versions here, so this is a backup from before the upgrade
+  cmd_backup
+  start_services
+  say "Upgraded. If something is wrong, go back with: databench restore $BACKUP_FILE"
+  info "Old images take up space. To remove them: docker image prune"
+}
+
+wanted_images() { compose config --images | xargs docker image inspect -f '{{.Id}}' | sort -u; }
+running_images() { compose ps -aq | xargs -r docker inspect -f '{{.Image}}' | sort -u; }
+
+# ---------- Backups ----------
+
+# The exact running versions, as lines for .env
+running_versions() {
+  local key service default id digest tag
+  while read -r key service default; do
+    id=$(compose ps -aq "$service" | xargs -r docker inspect -f '{{.Image}}')
+    [ -n "$id" ] || continue
+    digest=$(docker image inspect -f '{{range .RepoDigests}}{{println .}}{{end}}' "$id" | sed -n 's/.*@//p' | tail -n 1)
+    tag=$(get "$key" "$default")
+    [ -z "$digest" ] || echo "$key=${tag%%@*}@$digest"
+  done <<< "$COMPONENTS"
+}
+
+cmd_backup() {
+  need_root backup "$@"
+  [ -f "$ENV_FILE" ] || die "Nothing to back up yet"
+  local data dir keep
+  data=$(get DATA_DIR /var/lib/databench)
+  dir=$(get BACKUP_DIR /var/backups/databench)
+  keep=$(get BACKUP_KEEP 5)
+  [[ $keep =~ ^[1-9][0-9]*$ ]] || die "BACKUP_KEEP must be 1 or more"
+  BACKUP_FILE=$dir/databench-$(date +%Y%m%d-%H%M%S).tar.gz
+  install -d -m 700 "$dir" "$data/.meta"
+  install -m 600 "$ENV_FILE" "$data/.meta/env"
+  running_versions > "$data/.meta/versions"
+
+  say "Backing up (services stop until it's done)"
+  # Whatever happens, start the same containers again
+  trap 'rm -f "$BACKUP_FILE.part"; compose start >/dev/null 2>&1 || true' EXIT
+  compose stop >/dev/null 2>&1
+  (umask 077; tar -C "$data" -czf "$BACKUP_FILE.part" .meta grist minio postgres) || die "Backup failed"
+  mv "$BACKUP_FILE.part" "$BACKUP_FILE"
+  trap - EXIT
+  compose start >/dev/null 2>&1 || warn "Services didn't start again. Run: databench setup"
+  rm -rf "$data/.meta"
+  find "$dir" -maxdepth 1 -name 'databench-*.tar.gz' | sort -r | tail -n +$((keep + 1)) | xargs -r rm -f
+  info "Saved $BACKUP_FILE ($(du -h "$BACKUP_FILE" | cut -f1))"
+  info "It contains your secrets, so keep copies somewhere safe."
+}
+
+cmd_restore() {
+  [ $# -ge 1 ] || die "Usage: databench restore FILE"
+  local file; file=$(readlink -f "$1")
+  need_root restore "$file" "${@:2}"
+  [ -f "$ENV_FILE" ] || die "Run this first: ./databench setup"
+  local data old answer key value
+  data=$(get DATA_DIR /var/lib/databench)
+  say "Checking $file"
+  tar -tzf "$file" .meta/env .meta/versions >/dev/null 2>&1 || die "This isn't a readable databench backup"
+  if [ "${2:-}" != --yes ]; then
+    interactive || die "Add --yes to restore without being asked"
+    read -rp "    Replace all current data and settings with this backup? [y/N] " answer
+    [[ $answer = [yY]* ]] || die "Cancelled"
+  fi
+
+  # Unpack next to the current data first, so a bad file changes nothing.
+  # All of this stays inside the data folder, which may be a disk of its own.
+  local new=$data/.restoring
+  rm -rf "$new"
+  install -d -m 700 "$new"
+  tar -C "$new" -xzpf "$file" --numeric-owner || { rm -rf "$new"; die "Couldn't unpack the backup. Nothing was changed"; }
+  say "Restoring"
+  compose down >/dev/null 2>&1 || die "Couldn't stop the services. Nothing was changed"
+  old=$data/before-restore-$(date +%Y%m%d-%H%M%S)
+  install -d -m 700 "$old"
+  install -m 600 "$ENV_FILE" "$old/env"
+  mv "$data/grist" "$data/minio" "$data/postgres" "$old/"
+  mv "$new/grist" "$new/minio" "$new/postgres" "$data/"
+
+  # Settings come from the backup, except the ones that describe this VM
+  local keep=""
+  for key in DATABENCH_HOST DATA_DIR BACKUP_DIR; do
+    value=$(get "$key"); [ -z "$value" ] || keep+="$key=$value"$'\n'
+  done
+  cat "$new/.meta/env" > "$ENV_FILE"
+  while IFS='=' read -r key value; do
+    [ -z "$key" ] || put "$key" "$value"
+  done <<< "$keep$(cat "$new/.meta/versions")"
+  rm -rf "$new"
+  info "The data from before is in $old. Delete it when you no longer need it."
+  info "Component versions are now pinned in .env to those in the backup."
+  info "Remove the *_TAG lines there to get newer ones with the next upgrade."
+  cmd_setup
+}
+
+cmd_compose() { need_root compose "$@"; compose "$@"; }
+
+usage() { sed -n '2,/^set -/p' "$SELF" | sed '$d; s/^# \{0,1\}//'; }
+
+main() {
+  local cmd=${1:-help}
+  [ $# -eq 0 ] || shift
+  case $cmd in
+    setup|connect|update|upgrade|status|sync|logs|backup|restore|compose) "cmd_$cmd" "$@" ;;
+    help|-h|--help) usage ;;
+    *) usage >&2; die "Unknown command: $cmd" ;;
+  esac
+}
+
+# On one line, so bash has read it all before an update replaces this file
+main "$@"; exit

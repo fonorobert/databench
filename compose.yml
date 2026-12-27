@@ -1,0 +1,144 @@
+# Grist + Maxun. Settings come from .env, which "./databench setup" manages.
+# For local changes, use compose.override.yml: it's loaded too, and ignored by git.
+# The Maxun services follow https://github.com/getmaxun/maxun/blob/master/docker-compose.yml
+name: databench
+
+x-defaults: &defaults
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options: {max-size: 10m, max-file: "3"}
+
+services:
+  grist:
+    <<: *defaults
+    image: gristlabs/grist:${GRIST_TAG:-stable}
+    ports:
+      - "8484:8484"
+    volumes:
+      - ${DATA_DIR:-/var/lib/databench}/grist:/persist
+    environment:
+      APP_HOME_URL: http://${DATABENCH_HOST:?run ./databench setup}:8484
+      GRIST_DEFAULT_EMAIL: ${GRIST_EMAIL:?run ./databench setup}
+      GRIST_SESSION_SECRET: ${GRIST_SESSION_SECRET:?run ./databench setup}
+      GRIST_IN_SERVICE: "true"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8484/status"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+
+  postgres:
+    <<: *defaults
+    image: postgres:18
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${MAXUN_DB_PASSWORD:?run ./databench setup}
+      POSTGRES_DB: maxun
+    volumes:
+      # Postgres 18+ keeps its data in a versioned subfolder, so mount the parent
+      - ${DATA_DIR:-/var/lib/databench}/postgres:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d maxun"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  minio:
+    <<: *defaults
+    image: pgsty/silo:RELEASE.2026-11-12T00-00-00Z
+    command: server /data --console-address :9001
+    ports:
+      - "${MINIO_BIND:-127.0.0.1}:9000:9000"
+    volumes:
+      - ${DATA_DIR:-/var/lib/databench}/minio:/data
+    environment:
+      MINIO_ROOT_USER: minio
+      MINIO_ROOT_PASSWORD: ${MAXUN_MINIO_PASSWORD:?run ./databench setup}
+
+  browser:
+    <<: *defaults
+    image: getmaxun/maxun-browser:${MAXUN_BROWSER_TAG:-latest}
+    environment:
+      NODE_ENV: production
+      BROWSER_WS_PORT: "3001"
+      BROWSER_HEALTH_PORT: "3002"
+      BROWSER_WS_HOST: browser
+      BROWSER_SERVICE_TOKEN: ${MAXUN_BROWSER_TOKEN:?run ./databench setup}
+      PLAYWRIGHT_BROWSERS_PATH: /ms-playwright
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:3002/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+    mem_limit: 2g
+    cpus: 1.5
+    shm_size: 2gb
+    security_opt:
+      - seccomp:unconfined
+    cap_add:
+      - SYS_ADMIN
+
+  backend:
+    <<: *defaults
+    image: getmaxun/maxun-backend:${MAXUN_BACKEND_TAG:-latest}
+    ports:
+      - "8080:8080"
+    environment:
+      NODE_ENV: production
+      BACKEND_PORT: "8080"
+      BACKEND_URL: http://${DATABENCH_HOST}:8080
+      VITE_BACKEND_URL: http://${DATABENCH_HOST}:8080
+      PUBLIC_URL: http://${DATABENCH_HOST}:5173
+      VITE_PUBLIC_URL: http://${DATABENCH_HOST}:5173
+      JWT_SECRET: ${MAXUN_JWT_SECRET:?run ./databench setup}
+      SESSION_SECRET: ${MAXUN_SESSION_SECRET:?run ./databench setup}
+      ENCRYPTION_KEY: ${MAXUN_ENCRYPTION_KEY:?run ./databench setup}
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_NAME: maxun
+      DB_USER: postgres
+      DB_PASSWORD: ${MAXUN_DB_PASSWORD}
+      MINIO_ENDPOINT: minio
+      MINIO_PORT: "9000"
+      MINIO_ACCESS_KEY: minio
+      MINIO_SECRET_KEY: ${MAXUN_MINIO_PASSWORD}
+      MINIO_PUBLIC_URL: http://${DATABENCH_HOST}:9000
+      BROWSER_WS_HOST: browser
+      BROWSER_WS_PORT: "3001"
+      BROWSER_HEALTH_PORT: "3002"
+      BROWSER_SERVICE_TOKEN: ${MAXUN_BROWSER_TOKEN}
+      WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-1}
+      MAXUN_TELEMETRY: ${MAXUN_TELEMETRY:-true}
+      CI: "true"
+      CONTAINER: "true"
+    healthcheck:
+      # Any HTTP answer means the server is up. The image has no curl.
+      test: ["CMD", "node", "-e", "fetch('http://localhost:8080/').then(()=>process.exit(0),()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 60s
+    mem_limit: 6g
+    shm_size: 2gb
+    security_opt:
+      - seccomp:unconfined
+    depends_on:
+      postgres: {condition: service_healthy}
+      minio: {condition: service_started}
+      browser: {condition: service_healthy}
+
+  frontend:
+    <<: *defaults
+    image: getmaxun/maxun-frontend:${MAXUN_FRONTEND_TAG:-latest}
+    ports:
+      - "5173:5173"
+    environment:
+      FRONTEND_PORT: "5173"
+      PUBLIC_URL: http://${DATABENCH_HOST}:5173
+      BACKEND_URL: http://${DATABENCH_HOST}:8080
+      VITE_BACKEND_URL: http://${DATABENCH_HOST}:8080
+    depends_on:
+      - backend
