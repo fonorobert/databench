@@ -1,0 +1,68 @@
+# Sign-in for Grist and Maxun. The values in curly brackets come from the environment, see compose.yml.
+# People are managed with "databench user".
+theme: auto
+
+server:
+  address: tcp://:9091/authelia
+
+log:
+  level: info
+
+authentication_backend:
+  password_reset:
+    # Resetting works by email link
+    disable: {{ if env "SMTP_ADDRESS" }}false{{ else }}true{{ end }}
+  file:
+    path: /data/users.yml
+    watch: true
+    search:
+      email: true
+
+access_control:
+  default_policy: deny
+  rules:
+    # Everyone added with "databench user" may use Grist, only you may use Maxun
+    - domain: '{{ env "GRIST_DOMAIN" }}'
+      policy: '{{ env "LOGIN_POLICY" }}'
+    - domain: '{{ env "MAXUN_DOMAIN" }}'
+      subject: 'user:{{ env "OWNER" }}'
+      policy: '{{ env "LOGIN_POLICY" }}'
+
+session:
+  inactivity: 12 hours
+  expiration: 1 day
+  remember_me: 1 month
+  cookies:
+    - domain: '{{ env "GRIST_DOMAIN" }}'
+      authelia_url: 'https://{{ env "GRIST_DOMAIN" }}/authelia'
+    - domain: '{{ env "MAXUN_DOMAIN" }}'
+      authelia_url: 'https://{{ env "MAXUN_DOMAIN" }}/authelia'
+
+# Lock an account for a while after repeated wrong passwords
+regulation:
+  max_retries: 5
+  find_time: 2 minutes
+  ban_time: 10 minutes
+
+storage:
+  local:
+    path: /data/db.sqlite3
+
+totp:
+  issuer: databench
+
+ntp:
+  disable_failure: true
+
+notifier:
+{{- if env "SMTP_ADDRESS" }}
+  smtp:
+    address: '{{ env "SMTP_ADDRESS" }}'
+    username: '{{ env "SMTP_USERNAME" }}'
+    password: '{{ env "SMTP_PASSWORD" }}'
+    sender: '{{ env "SMTP_SENDER" }}'
+{{- else }}
+  # Without email, read codes with "databench user code"
+  filesystem:
+    filename: /data/notification.txt
+{{- end }}

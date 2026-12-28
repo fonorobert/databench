@@ -1,0 +1,765 @@
+#!/usr/bin/env bash
+# databench: set up and look after Grist, Maxun and the sync between them.
+#
+#   databench setup            install or repair everything, and apply changes to .env
+#   databench connect          enter the API keys and turn on the scheduled sync
+#   databench user add EMAIL [NAME]   let someone sign in to Grist (Maxun is only for you)
+#   databench user list | remove EMAIL | password EMAIL | code
+#   databench update           get the newest version of this repo and apply it
+#   databench upgrade          back up, then update Grist, Maxun and the login
+#   databench status           show services, versions and the last sync
+#   databench sync [options]   sync now; options go to maxun2grist.py (try --help)
+#   databench logs [service]   follow logs; "logs sync" shows the sync's log
+#   databench backup           save all data, settings and secrets to one file
+#   databench restore FILE     put a backup back
+#   databench compose ...      run docker compose with this setup
+#
+# Every command is safe to run again. Settings live in .env next to this script.
+set -euo pipefail
+
+SELF=$(readlink -f "${BASH_SOURCE[0]}")
+REPO=$(dirname "$SELF")
+ENV_FILE=$REPO/.env
+SYNC_ENV=/etc/maxun2grist.env
+# Folders in DATA_DIR that hold data
+DATA_FOLDERS="authelia grist minio postgres"
+# Setting, service and default tag of each versioned component, as in compose.yml
+COMPONENTS="GRIST_TAG grist stable
+AUTHELIA_TAG authelia 4
+CADDY_TAG gateway 2
+CLOUDFLARED_TAG tunnel latest
+MAXUN_BACKEND_TAG backend latest
+MAXUN_FRONTEND_TAG frontend latest
+MAXUN_BROWSER_TAG browser latest"
+
+say()  { printf '\n==> %s\n' "$*"; }
+info() { printf '    %s\n' "$*"; }
+warn() { printf '    WARNING: %s\n' "$*" >&2; }
+die()  { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+interactive() { [ -t 0 ] && [ -t 1 ]; }
+
+need_root() {
+  [ "$EUID" -eq 0 ] && return
+  command -v sudo >/dev/null || die "Run this as root, or install sudo"
+  exec sudo "$SELF" "$@"
+}
+
+# ---------- .env ----------
+
+get() {  # get KEY [DEFAULT]
+  local value=
+  [ -f "$ENV_FILE" ] && value=$(sed -n "s/^$1=//p" "$ENV_FILE" | tail -n 1 | sed 's/[[:space:]]*$//')
+  printf '%s' "${value:-${2:-}}"
+}
+
+put() {  # put KEY VALUE; keeps the file's owner and permissions
+  local content
+  content=$(KEY=$1 VALUE=$2 awk '
+    index($0, ENVIRON["KEY"] "=") == 1 { if (!done) print ENVIRON["KEY"] "=" ENVIRON["VALUE"]; done = 1; next }
+    { print }
+    END { if (!done) print ENVIRON["KEY"] "=" ENVIRON["VALUE"] }' "$ENV_FILE")
+  printf '%s\n' "$content" > "$ENV_FILE"
+}
+
+plain() {  # refuse values that Compose or systemd would read differently
+  [[ $1 =~ ^[A-Za-z0-9._:/@+=*,\ -]*$ ]]
+}
+
+ask() {  # ask KEY QUESTION [DEFAULT]
+  local answer
+  interactive || die "$1 is empty. Fill it in in $ENV_FILE, then run this again"
+  while true; do
+    read -rp "    $2${3:+ [$3]}: " answer || die "Cancelled"
+    answer=${answer:-${3:-}}
+    if [ -n "$answer" ] && plain "$answer" && [[ $answer != *" "* ]]; then break; fi
+    info "Please enter a value without spaces, quotes or dollar signs."
+  done
+  put "$1" "$answer"
+}
+
+path_problem() {  # path_problem PATH; prints why it can't be used, or nothing
+  if ! [[ $1 =~ ^(/[A-Za-z0-9._@+-]+)+$ ]] || [[ $1/ = */../* || $1/ = */./* ]]; then
+    echo "Use a full path such as /mnt/disk/databench, without spaces"
+  elif [ -e "$1" ] && [ ! -d "$1" ]; then
+    echo "$1 is a file, not a folder"
+  fi
+}
+
+data_problem() {  # as path_problem, for the data folder, which has to be databench's own
+  local problem; problem=$(path_problem "$1")
+  if [ -z "$problem" ] && [ -d "$1" ] && [ ! -d "$1/authelia" ] &&
+     [ -n "$(find "$1" -mindepth 1 -maxdepth 1 ! -name lost+found -print -quit)" ]; then
+    problem="$1 already has other files in it. Use a folder of its own, such as $1/databench"
+  fi
+  printf '%s' "$problem"
+}
+
+ask_path() {  # ask_path KEY QUESTION DEFAULT CHECK_FUNCTION
+  local answer problem
+  while true; do
+    read -rp "    $2 [$3]: " answer || die "Cancelled"
+    answer=${answer:-$3}
+    [ "$answer" = / ] || answer=${answer%/}
+    problem=$("$4" "$answer")
+    [ -n "$problem" ] || break
+    info "$problem."
+  done
+  put "$1" "$answer"
+}
+
+choose_folders() {
+  local data=/var/lib/databench backup=/var/backups/databench answer problem
+  if first_setup && [ -z "$(get DATA_DIR)$(get BACKUP_DIR)" ]; then
+    info "Data will be kept in $data, and backups in $backup."
+    read -rp "    Is that OK? [Y/n] " answer || die "Cancelled"
+    if [[ $answer = [nN]* ]]; then
+      ask_path DATA_DIR "Folder for data" "$data" data_problem
+      ask_path BACKUP_DIR "Folder for backups" "$backup" path_problem
+    fi
+  fi
+  data=$(get DATA_DIR "$data") backup=$(get BACKUP_DIR "$backup")
+  problem=$(data_problem "$data"); [ -z "$problem" ] || die "DATA_DIR: $problem"
+  problem=$(path_problem "$backup"); [ -z "$problem" ] || die "BACKUP_DIR: $problem"
+  # Secrets for data that already exists can't be made up again
+  if [ -d "$data/postgres" ] && [ -z "$(get MAXUN_DB_PASSWORD)" ]; then
+    die "There is existing data in $data, but .env doesn't have its secrets.
+Put the old .env back, or move that folder away to start from scratch"
+  fi
+}
+
+# Optional settings are only asked for before the first start
+first_setup() { interactive && [ ! -d "$(get DATA_DIR /var/lib/databench)/postgres" ]; }
+
+yes_no() {  # yes_no QUESTION DEFAULT(y|n)
+  local answer hint="y/N"
+  [ "$2" = n ] || hint="Y/n"
+  read -rp "    $1 [$hint] " answer || die "Cancelled"
+  [[ ${answer:-$2} = [yY]* ]]
+}
+
+choose_options() {
+  local token
+  if [ -z "$(get LOGIN_POLICY)" ]; then
+    if yes_no "Require two-step login, with a code from an app? Best if this is reachable from the internet" y
+    then put LOGIN_POLICY two_factor; else put LOGIN_POLICY one_factor; fi
+  fi
+  if [ -z "$(get CLOUDFLARE_TUNNEL_TOKEN)" ] && ! yes_no "Will your own reverse proxy handle HTTPS? Answer n for a Cloudflare Tunnel" y; then
+    while true; do
+      read -rsp "    Paste the tunnel's token (it stays hidden), or press Enter to add it to .env later: " token || die "Cancelled"
+      echo
+      if plain "$token" && [[ $token != *" "* ]]; then break; fi
+      info "That doesn't look like a token. Paste only the token, not the whole command."
+    done
+    [ -z "$token" ] || put CLOUDFLARE_TUNNEL_TOKEN "$token"
+  fi
+  if [ -z "$(get MAXUN_TELEMETRY)" ]; then
+    if yes_no "Send usage statistics, including your email, to Maxun's makers?" n
+    then put MAXUN_TELEMETRY true; else put MAXUN_TELEMETRY false; fi
+  fi
+}
+
+ask_domain() {  # ask_domain KEY NAME EXAMPLE
+  [ -n "$(get "$1")" ] || ask "$1" "Domain for $2, e.g. $3"
+  [[ $(get "$1") =~ ^[a-z0-9-]+(\.[a-z0-9-]+)+$ ]] || die "$1 must be only a lower case domain such as $3, without https://"
+}
+
+prepare_env() {
+  say "Checking settings in $ENV_FILE"
+  if [ ! -f "$ENV_FILE" ]; then
+    install -m 600 "$REPO/.env.example" "$ENV_FILE"
+    info "Created .env"
+  fi
+  chown --reference="$REPO" "$ENV_FILE"
+  chmod 600 "$ENV_FILE"
+
+  # Settings that a newer version of the repo added
+  local key
+  while read -r key; do
+    grep -q "^$key=" "$ENV_FILE" || { put "$key" ""; info "Added new setting $key"; }
+  done < <(sed -n 's/^\([A-Z_]*\)=.*/\1/p' "$REPO/.env.example")
+
+  local address
+  address=$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' || true)
+  [ -n "$(get DATABENCH_HOST)" ] || ask DATABENCH_HOST "This VM's address on your network" "$address"
+  [[ $(get DATABENCH_HOST) =~ ^[A-Za-z0-9.-]+$ ]] || die "DATABENCH_HOST must be only an IP or hostname, without http:// or a port"
+  ask_domain GRIST_DOMAIN Grist grist.example.com
+  ask_domain MAXUN_DOMAIN Maxun "maxun.$(get GRIST_DOMAIN | cut -d. -f2-)"
+  if [[ .$(get GRIST_DOMAIN) = *.$(get MAXUN_DOMAIN) || .$(get MAXUN_DOMAIN) = *.$(get GRIST_DOMAIN) ]]; then
+    die "GRIST_DOMAIN and MAXUN_DOMAIN must differ, and one can't be part of the other"
+  fi
+  [ -n "$(get GRIST_EMAIL)" ] || ask GRIST_EMAIL "Your email, to sign in"
+  valid_email "$(get GRIST_EMAIL)" || die "GRIST_EMAIL must be a lower case email address"
+  [[ $(get LOGIN_POLICY one_factor) =~ ^(one|two)_factor$ ]] || die "LOGIN_POLICY must be one_factor or two_factor"
+  [ -z "$(get SMTP_ADDRESS)" ] || [ -n "$(get SMTP_SENDER)" ] || die "SMTP_SENDER is empty. Set it to the address to send from"
+
+  if first_setup; then choose_options; fi
+  choose_folders
+
+  for key in GRIST_SESSION_SECRET AUTHELIA_SESSION_SECRET AUTHELIA_STORAGE_KEY AUTHELIA_JWT_SECRET \
+             MAXUN_JWT_SECRET MAXUN_SESSION_SECRET MAXUN_ENCRYPTION_KEY \
+             MAXUN_DB_PASSWORD MAXUN_MINIO_PASSWORD MAXUN_BROWSER_TOKEN; do
+    [ -n "$(get "$key")" ] || { put "$key" "$(openssl rand -hex 32)"; info "Generated $key"; }
+  done
+  while IFS='=' read -r key value; do
+    plain "$value" || die "$key in .env contains quotes, dollar signs or other special characters. Use a plain value"
+  done < <(grep '^[A-Z_]*=' "$ENV_FILE")
+}
+
+# ---------- Setup ----------
+
+check_os() {
+  # shellcheck source=/dev/null
+  . /etc/os-release
+  case $ID in
+    ubuntu|debian) ;;
+    *) die "This needs Ubuntu or Debian, found ${PRETTY_NAME:-$ID}" ;;
+  esac
+}
+
+install_packages() {
+  say "Checking packages"
+  export DEBIAN_FRONTEND=noninteractive
+  local missing=() pkg
+  for pkg in ca-certificates curl git iproute2 openssl python3 python3-yaml tzdata; do
+    [ "$(dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null)" = "install ok installed" ] || missing+=("$pkg")
+  done
+  if [ ${#missing[@]} -gt 0 ]; then
+    info "Installing ${missing[*]}"
+    apt-get update -qq
+    apt-get install -yqq "${missing[@]}" >/dev/null
+  fi
+
+  if ! command -v docker >/dev/null; then
+    info "Installing Docker from docker.com"
+    install -d -m 755 /etc/apt/keyrings
+    curl -fsSL "https://download.docker.com/linux/$ID/gpg" -o /etc/apt/keyrings/docker.asc
+    chmod 644 /etc/apt/keyrings/docker.asc
+    cat > /etc/apt/sources.list.d/docker.sources <<EOF
+Types: deb
+URIs: https://download.docker.com/linux/$ID
+Suites: $VERSION_CODENAME
+Components: stable
+Architectures: $(dpkg --print-architecture)
+Signed-By: /etc/apt/keyrings/docker.asc
+EOF
+    apt-get update -qq
+    apt-get install -yqq docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin >/dev/null
+  fi
+  if [ "$(uname -m)" = x86_64 ] && [[ $(< /proc/cpuinfo) != *xsave* ]]; then
+    warn "This VM's CPU type lacks XSAVE, so Grist's formula sandbox won't work.
+             Set the CPU type to \"host\" in your VM software"
+  fi
+  docker compose version >/dev/null 2>&1 ||
+    die "Docker is installed without Compose v2. Install docker-compose-plugin (or docker-compose-v2 on Ubuntu's own Docker)"
+  docker info >/dev/null 2>&1 || systemctl enable --now --quiet docker
+}
+
+compose() {
+  local profile=()
+  [ -z "$(get CLOUDFLARE_TUNNEL_TOKEN)" ] || profile=(--profile tunnel)
+  GATEWAY_CONFIG_HASH=$(cat "$REPO"/gateway/* | sha256sum | cut -c1-16) \
+    docker compose --project-directory "$REPO" "${profile[@]}" "$@"
+}
+
+check_ports() {
+  local port name used=0
+  for port in 8484 8485 8486 8487; do
+    [ -n "$(ss -Hltn "sport = :$port")" ] || continue
+    [ -z "$(docker ps -q --filter label=com.docker.compose.project=databench --filter "publish=$port")" ] || continue
+    name=$(ss -Hltnp "sport = :$port" | sed -n 's/.*users:(("\([^"]*\)".*/\1/p' | sort -u | paste -sd ' ')
+    warn "Port $port is already used by ${name:-another program}"
+    used=1
+  done
+  [ "$used" = 0 ] || die "Stop whatever uses those ports, then run this again"
+}
+
+start_services() {
+  say "Starting Grist and Maxun"
+  local data; data=$(get DATA_DIR /var/lib/databench)
+  [ -d "$data" ] || info "The first time downloads about 2 GB, so this can take a while."
+  install -d -m 700 "$data" "$data/authelia"
+  if [ ! -f "$data/authelia/users.yml" ]; then cmd_user add "$(get GRIST_EMAIL)"; fi
+  # Compose leaves the tunnel running when it's no longer wanted
+  [ -n "$(get CLOUDFLARE_TUNNEL_TOKEN)" ] || compose --profile tunnel rm -sf tunnel >/dev/null 2>&1
+  if ! compose up -d --quiet-pull --remove-orphans --wait --wait-timeout 300; then
+    compose ps -a
+    die "Some services didn't start. If the reason isn't shown above, look at: databench logs"
+  fi
+  if [ -n "$(get CLOUDFLARE_TUNNEL_TOKEN)" ]; then
+    sleep 3   # it stops within a second or two when the token is wrong
+    if [[ $(compose logs --tail 5 tunnel 2>/dev/null) = *"token is not valid"* ]]; then
+      warn "Cloudflare's tunnel doesn't accept CLOUDFLARE_TUNNEL_TOKEN. Correct it in .env and run: databench setup"
+    fi
+  fi
+}
+
+install_sync() {
+  say "Installing the sync"
+  install -m 755 "$REPO/scripts/maxun2grist.py" /usr/local/bin/maxun2grist.py
+  ln -sfn "$SELF" /usr/local/bin/databench
+  printf '#!/bin/sh\nexec databench sync "$@"\n' > /usr/local/bin/m2g
+  chmod 755 /usr/local/bin/m2g
+
+  local tmp; tmp=$(mktemp)
+  cat > "$tmp" <<EOF
+# Written by "databench setup" from $ENV_FILE. Edit that file instead.
+GRIST_URL=http://localhost:8485
+GRIST_API_KEY=$(get GRIST_API_KEY)
+GRIST_CONTROL_DOC=$(get GRIST_CONTROL_DOC)
+MAXUN_URL=http://localhost:8487
+MAXUN_API_KEY=$(get MAXUN_API_KEY)
+EOF
+  install -m 600 "$tmp" "$SYNC_ENV"
+  rm -f "$tmp"
+
+  local schedule; schedule=$(get SYNC_SCHEDULE '*:20')
+  systemd-analyze calendar "$schedule" >/dev/null 2>&1 || die "SYNC_SCHEDULE '$schedule' isn't a valid systemd time"
+  install -m 644 "$REPO/systemd/maxun2grist.service" /etc/systemd/system/
+  sed "s|@SYNC_SCHEDULE@|$schedule|" "$REPO/systemd/maxun2grist.timer" > /etc/systemd/system/maxun2grist.timer
+
+  local backup; backup=$(get BACKUP_SCHEDULE '*-*-* 03:40')
+  sed "s|@REPO@|$REPO|" "$REPO/systemd/databench-backup.service" > /etc/systemd/system/databench-backup.service
+  if [ "$backup" = off ]; then
+    systemctl disable --quiet --now databench-backup.timer 2>/dev/null || true
+    rm -f /etc/systemd/system/databench-backup.timer
+  else
+    systemd-analyze calendar "$backup" >/dev/null 2>&1 || die "BACKUP_SCHEDULE '$backup' isn't a valid systemd time"
+    sed "s|@BACKUP_SCHEDULE@|$backup|" "$REPO/systemd/databench-backup.timer" > /etc/systemd/system/databench-backup.timer
+  fi
+  systemctl daemon-reload
+  if [ "$backup" != off ]; then
+    systemctl enable --quiet databench-backup.timer
+    systemctl restart databench-backup.timer
+    info "Scheduled backup is on ($backup)"
+  fi
+  if connected; then
+    systemctl enable --quiet maxun2grist.timer
+    systemctl restart maxun2grist.timer
+    info "Scheduled sync is on ($schedule)"
+  fi
+}
+
+show_urls() {
+  info "Grist: https://$(get GRIST_DOMAIN)"
+  info "Maxun: https://$(get MAXUN_DOMAIN)"
+}
+
+cmd_setup() {
+  need_root setup "$@"
+  check_os
+  install_packages
+  prepare_env
+  check_ports
+  start_services
+  install_sync
+  if ! connected; then
+    if interactive; then
+      cmd_connect
+    else
+      say "Services are running. To finish, run: databench connect"
+      show_urls
+    fi
+    return
+  fi
+  say "Everything is set up"
+  show_urls
+}
+
+# ---------- Connecting Grist and Maxun ----------
+
+connected() { [ -n "$(get GRIST_API_KEY)" ] && [ -n "$(get MAXUN_API_KEY)" ] && [ -n "$(get GRIST_CONTROL_DOC)" ]; }
+
+# The header goes through stdin, so keys never show up in the process list
+grist_api() {  # grist_api KEY PATH [curl options]
+  local key=$1 path=$2; shift 2
+  printf 'Authorization: Bearer %s' "$key" | curl -fsS -m 30 -H @- "$@" "http://localhost:8485/api/$path"
+}
+maxun_api() { printf 'x-api-key: %s' "$1" | curl -fsS -m 30 -H @- "http://localhost:8487/api/$2"; }
+check_grist() { grist_api "$1" profile/user >/dev/null 2>&1; }
+check_maxun() { maxun_api "$1" robots >/dev/null 2>&1; }
+
+ask_key() {  # ask_key KEY CHECK_FUNCTION
+  local value
+  value=$(get "$1")
+  if [ -n "$value" ] && "$2" "$value"; then info "The saved key works"; return; fi
+  [ -z "$value" ] || warn "The saved key was refused"
+  interactive || die "Put a working $1 in $ENV_FILE, then run this again"
+  while true; do
+    read -rsp "    Paste the key (it stays hidden), or press Enter to do this later: " value || value=
+    echo
+    [ -n "$value" ] || { info "Run this when you're ready: databench connect"; exit 0; }
+    if plain "$value" && "$2" "$value"; then break; fi
+    info "That key was refused. Try again."
+  done
+  put "$1" "$value"
+  info "The key works"
+}
+
+control_doc() {
+  local key id space
+  key=$(get GRIST_API_KEY) id=$(get GRIST_CONTROL_DOC)
+  if [ -n "$id" ]; then
+    grist_api "$key" "docs/$id" >/dev/null || die "Can't open the document in GRIST_CONTROL_DOC. Correct it, or empty it in .env to create a new one"
+    return
+  fi
+  # Use an existing "Research hub", else create one. Org 0 is your personal area
+  local spaces
+  spaces=$(grist_api "$key" orgs/0/workspaces) || die "Couldn't list your Grist documents"
+  read -r space id < <(python3 -c '
+import json, sys
+spaces = [w for w in json.load(sys.stdin) if not w.get("isSupportWorkspace")]
+docs = [d["id"] for w in spaces for d in w["docs"] if d["name"] == "Research hub"]
+print(spaces[0]["id"] if spaces else "", docs[0] if docs else "")' <<< "$spaces") || true
+  if [ -n "$id" ]; then
+    info "Using the existing document Research hub"
+  else
+    [ -n "$space" ] || die "Grist has no workspace to create the Research hub document in"
+    id=$(grist_api "$key" "workspaces/$space/docs" -H 'Content-Type: application/json' -d '{"name": "Research hub"}' |
+      python3 -c 'import json, sys; print(json.load(sys.stdin))')
+    info "Created the document Research hub"
+  fi
+  put GRIST_CONTROL_DOC "$id"
+}
+
+cmd_connect() {
+  need_root connect "$@"
+  [ -f "$ENV_FILE" ] || die "Run this first: ./databench setup"
+  say "Make Grist and Maxun reachable"
+  check_domain "$(get GRIST_DOMAIN)" 8484
+  check_domain "$(get MAXUN_DOMAIN)" 8486
+  say "Connect Grist"
+  info "Open https://$(get GRIST_DOMAIN) and sign in as $(get GRIST_EMAIL)."
+  if [ "$(get LOGIN_POLICY)" = two_factor ] && [ -z "$(get SMTP_ADDRESS)" ]; then
+    info "Adding your authenticator app needs a one-time code. To see it, open a second"
+    info "terminal on this VM and run: databench user code"
+  fi
+  info "Then: profile menu > Profile Settings > API Key > Create"
+  ask_key GRIST_API_KEY check_grist
+  say "Connect Maxun"
+  info "Open https://$(get MAXUN_DOMAIN), sign in the same way, then register an account in Maxun."
+  info "Then: API Key in the menu > generate one"
+  ask_key MAXUN_API_KEY check_maxun
+  say "Preparing the Sync table"
+  control_doc
+  install_sync
+  run_sync --init | sed 's/^/    /'
+  say "Everything is set up"
+  show_urls
+  info "Next: docs/playbook.md explains how to start a project"
+}
+
+check_domain() {  # check_domain DOMAIN PORT
+  local domain=$1
+  if [[ $(curl -fsS -m 10 "https://$domain/authelia/api/health" 2>/dev/null) = *OK* ]]; then
+    info "https://$domain works"
+    return
+  fi
+  warn "https://$domain doesn't reach this VM yet, or not from the VM itself."
+  if [ -n "$(get CLOUDFLARE_TUNNEL_TOKEN)" ]; then
+    info "In the Cloudflare tunnel, add the public hostname $domain with the service http://gateway:$2"
+  else
+    info "In your reverse proxy, send $domain to http://$(get DATABENCH_HOST):$2, with websockets on."
+    info "For a Cloudflare Tunnel, set CLOUDFLARE_TUNNEL_TOKEN in .env and run: databench setup"
+  fi
+}
+
+# ---------- People ----------
+
+valid_email() { [[ $1 =~ ^[a-z0-9._+-]+@[a-z0-9-]+(\.[a-z0-9-]+)+$ ]]; }
+
+# Authelia also writes this file, when people change their own password
+users_file() {  # users_file list | has EMAIL | set EMAIL HASH [NAME] | remove EMAIL
+  python3 - "$(get DATA_DIR /var/lib/databench)/authelia/users.yml" "$@" <<'EOF'
+import os, sys, yaml
+path, action, *args = sys.argv[1:]
+data = {}
+if os.path.exists(path):
+    with open(path) as f:
+        data = yaml.safe_load(f) or {}
+users = data.setdefault("users", {})
+if action == "list":
+    for email, user in users.items():
+        print(f"    {email}  ({user['displayname']})")
+    sys.exit()
+if action == "has":
+    sys.exit(args[0] not in users)
+if action == "set":
+    user = users.setdefault(args[0], {"email": args[0]})
+    user["password"] = args[1]
+    if len(args) > 2:
+        user["displayname"] = args[2]
+elif action == "remove":
+    del users[args[0]]
+fd = os.open(path + ".new", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with open(fd, "w") as f:
+    yaml.safe_dump(data, f, allow_unicode=True)
+os.replace(path + ".new", path)
+EOF
+}
+
+# Authelia keeps sessions in memory. The gateway holds open documents' connections
+end_sessions() { compose restart authelia gateway >/dev/null 2>&1; }
+
+cmd_user() {
+  need_root user "$@"
+  [ -f "$ENV_FILE" ] || die "Run this first: ./databench setup"
+  local action=${1:-list} email=${2:-} name output code
+  email=${email,,}
+  case $action in
+    list) say "People who can sign in to Grist"; users_file list; return ;;
+    code)
+      code=$(get DATA_DIR /var/lib/databench)/authelia/notification.txt
+      [ -s "$code" ] || die "No code has been asked for, or codes go out by email"
+      cat "$code"; return ;;
+    add|password|remove) valid_email "$email" || die "Usage: databench user $action EMAIL" ;;
+    *) die "Usage: databench user add|list|password|remove|code" ;;
+  esac
+  if [ "$action" = add ]; then
+    if users_file has "$email"; then die "$email can already sign in. For a new password: databench user password $email"; fi
+  else
+    users_file has "$email" || die "There is no user $email"
+  fi
+
+  if [ "$action" = remove ]; then
+    [ "$email" != "$(get GRIST_EMAIL)" ] || die "$email is the admin set in .env, so it can't be removed"
+    users_file remove "$email"
+    end_sessions
+    info "$email can't sign in any more. Everyone else has to sign in again."
+    info "Their documents stay in Grist."
+    return
+  fi
+
+  output=$(compose run --rm --no-deps -T authelia authelia crypto hash generate argon2 --random --random.length 20 </dev/null 2>/dev/null) ||
+    die "Couldn't create a password"
+  local password hash
+  password=$(sed -n 's/^Random Password: //p' <<< "$output") hash=$(sed -n 's/^Digest: //p' <<< "$output")
+  [ -n "$password" ] && [ -n "$hash" ] || die "Couldn't create a password"
+  if [ "$action" = add ]; then
+    name=${*:3}
+    users_file set "$email" "$hash" "${name:-${email%%@*}}"
+    say "$email can now sign in to Grist"
+  else
+    users_file set "$email" "$hash"
+    end_sessions
+    say "New password for $email. Everyone has to sign in again"
+  fi
+  info "Address:  https://$(get GRIST_DOMAIN)"
+  info "Email:    $email"
+  info "Password: $password"
+  info "This password isn't shown again."
+}
+
+# ---------- Daily use ----------
+
+run_sync() (
+  set -a
+  # shellcheck source=/dev/null
+  . "$SYNC_ENV"
+  exec python3 /usr/local/bin/maxun2grist.py "$@"
+)
+
+cmd_sync() {
+  need_root sync "$@"
+  connected || die "Run this first: databench connect"
+  run_sync "$@"
+}
+
+cmd_status() {
+  need_root status
+  [ -f "$ENV_FILE" ] || die "Not set up yet. Run: ./databench setup"
+  say "Services"
+  compose ps -a --format 'table {{.Service}}\t{{.Status}}\t{{.Image}}'
+  say "Sync"
+  if connected; then
+    info "Next run:    $(systemctl list-timers --all --no-pager --legend=no maxun2grist.timer | awk '{print $2, $3, $4}')"
+    info "Last result: $(systemctl show -p Result --value maxun2grist.service)"
+    journalctl -u maxun2grist.service -n 5 --no-pager -o cat 2>/dev/null | sed 's/^/    /' || true
+  else
+    info "Not connected yet. Run: databench connect"
+  fi
+  say "Storage"
+  info "Data:    $(du -sh "$(get DATA_DIR /var/lib/databench)" 2>/dev/null | cut -f1)"
+  info "Next backup: $(systemctl list-timers --all --no-pager --legend=no databench-backup.timer | awk '{print $2, $3, $4}')"
+  info "Last scheduled backup: $(systemctl show -p Result --value databench-backup.service)"
+  info "Backups: $(find "$(get BACKUP_DIR /var/backups/databench)" -name 'databench-*.tar.gz' 2>/dev/null | wc -l)"
+  say "Addresses"
+  show_urls
+}
+
+cmd_logs() {
+  need_root logs "$@"
+  if [ "${1:-}" = sync ]; then exec journalctl -u maxun2grist.service -n 100 -f; fi
+  compose logs --tail 100 -f "$@"
+}
+
+# ---------- Updating ----------
+
+cmd_update() {
+  # Pull as the owner of the clone, so their GitHub access is used
+  local owner; owner=$(stat -c %U "$REPO")
+  local git=(git -C "$REPO")
+  if [ "$EUID" -eq 0 ] && [ "$owner" != root ]; then git=(runuser -u "$owner" -- env HOME="$(getent passwd "$owner" | cut -d: -f6)" git -C "$REPO"); fi
+  say "Getting the newest version of this repo"
+  "${git[@]}" pull --ff-only || die "Couldn't pull. If you changed files here, commit or stash them first"
+  exec "$SELF" setup   # start over with the new version of this script
+}
+
+cmd_upgrade() {
+  need_root upgrade "$@"
+  [ -f "$ENV_FILE" ] || die "Run this first: ./databench setup"
+  local key default tag
+  say "Downloading the newest component versions"
+  while read -r key _ default; do
+    tag=$(get "$key" "$default")
+    [ "$tag" = "$default" ] || info "$key is set to $tag in .env"
+  done <<< "$COMPONENTS"
+  compose pull --quiet
+  if [ "$(wanted_images)" = "$(running_images)" ]; then
+    info "Everything is already up to date"
+    return
+  fi
+  # Containers still run the old versions here, so this is a backup from before the upgrade
+  cmd_backup
+  start_services
+  say "Upgraded. If something is wrong, go back with: databench restore $BACKUP_FILE"
+  info "Old images take up space. To remove them: docker image prune"
+}
+
+wanted_images() { compose config --images | xargs docker image inspect -f '{{.Id}}' | sort -u; }
+running_images() { compose ps -aq | xargs -r docker inspect -f '{{.Image}}' | sort -u; }
+
+# ---------- Backups ----------
+
+# The exact running versions, as lines for .env
+running_versions() {
+  local key service default id digest tag
+  while read -r key service default; do
+    id=$(compose ps -aq "$service" 2>/dev/null | xargs -r docker inspect -f '{{.Image}}') || true   # no tunnel
+    [ -n "$id" ] || continue
+    digest=$(docker image inspect -f '{{range .RepoDigests}}{{println .}}{{end}}' "$id" | sed -n 's/.*@//p' | tail -n 1)
+    tag=$(get "$key" "$default")
+    [ -z "$digest" ] || echo "$key=${tag%%@*}@$digest"
+  done <<< "$COMPONENTS"
+}
+
+resume_services() {
+  local n
+  compose unpause authelia >/dev/null 2>&1 || true
+  compose start >/dev/null 2>&1 || return 1
+  # Docker calls a container unhealthy after a pause, until its next check
+  for ((n = 0; n < 30; n++)); do
+    [[ $(compose ps --format '{{.Health}}' authelia) != healthy ]] || return 0
+    sleep 1
+  done
+  return 1
+}
+
+running_robots() {
+  compose exec -T postgres psql -U postgres -d maxun -tAc \
+    "select count(*) from run where status in ('running', 'queued')" 2>/dev/null </dev/null || echo 0
+}
+
+cmd_backup() {
+  need_root backup "$@"
+  [ -f "$ENV_FILE" ] || die "Nothing to back up yet"
+  local data dir keep n
+  data=$(get DATA_DIR /var/lib/databench)
+  dir=$(get BACKUP_DIR /var/backups/databench)
+  keep=$(get BACKUP_KEEP 7)
+  [[ $keep =~ ^[1-9][0-9]*$ ]] || die "BACKUP_KEEP must be 1 or more"
+  BACKUP_FILE=$dir/databench-$(date +%Y%m%d-%H%M%S).tar.gz
+  [ -d "$dir" ] || install -d -m 700 "$dir"   # leave an existing folder's permissions alone
+  install -d -m 700 "$data/.meta"
+  install -m 600 "$ENV_FILE" "$data/.meta/env"
+  running_versions > "$data/.meta/versions"
+
+  if [ "${1:-}" = --wait ]; then
+    # Let running robots finish, for at most an hour
+    for ((n = 0; n < 60; n++)); do
+      [ "$(running_robots)" != 0 ] || break
+      [ "$n" -gt 0 ] || info "Waiting for running robots to finish"
+      sleep 60
+    done
+  fi
+
+  say "Backing up (Grist and Maxun stop until it's done)"
+  # Whatever happens, start the same containers again
+  trap 'rm -f "$BACKUP_FILE.part"; resume_services || true' EXIT
+  compose stop grist backend frontend browser postgres minio >/dev/null 2>&1
+  # Freezing the login instead of stopping it keeps everyone signed in
+  compose pause authelia >/dev/null 2>&1 || true
+  # shellcheck disable=SC2086
+  (umask 077; tar -C "$data" -czf "$BACKUP_FILE.part" .meta $DATA_FOLDERS) || die "Backup failed"
+  mv "$BACKUP_FILE.part" "$BACKUP_FILE"
+  trap - EXIT
+  resume_services || warn "Services didn't start again. Run: databench setup"
+  rm -rf "$data/.meta"
+  find "$dir" -maxdepth 1 -name 'databench-*.tar.gz' | sort -r | tail -n +$((keep + 1)) | xargs -r rm -f
+  info "Saved $BACKUP_FILE ($(du -h "$BACKUP_FILE" | cut -f1))"
+  info "It contains your secrets, so keep copies somewhere safe."
+}
+
+cmd_restore() {
+  [ $# -ge 1 ] || die "Usage: databench restore FILE"
+  local file; file=$(readlink -f "$1")
+  need_root restore "$file" "${@:2}"
+  [ -f "$ENV_FILE" ] || die "Run this first: ./databench setup"
+  local data old answer key value
+  data=$(get DATA_DIR /var/lib/databench)
+  say "Checking $file"
+  tar -tzf "$file" .meta/env .meta/versions >/dev/null 2>&1 || die "This isn't a readable databench backup"
+  if [ "${2:-}" != --yes ]; then
+    interactive || die "Add --yes to restore without being asked"
+    read -rp "    Replace all current data and settings with this backup? [y/N] " answer
+    [[ $answer = [yY]* ]] || die "Cancelled"
+  fi
+
+  # Unpack next to the current data first, so a bad file changes nothing.
+  # All of this stays inside the data folder, which may be a disk of its own.
+  local new=$data/.restoring
+  rm -rf "$new"
+  install -d -m 700 "$new"
+  tar -C "$new" -xzpf "$file" --numeric-owner || { rm -rf "$new"; die "Couldn't unpack the backup. Nothing was changed"; }
+  say "Restoring"
+  compose down >/dev/null 2>&1 || die "Couldn't stop the services. Nothing was changed"
+  old=$data/before-restore-$(date +%Y%m%d-%H%M%S)
+  install -d -m 700 "$old"
+  install -m 600 "$ENV_FILE" "$old/env"
+  local folder
+  for folder in $DATA_FOLDERS; do
+    mv "$data/$folder" "$old/"
+    mv "$new/$folder" "$data/"
+  done
+
+  # Settings come from the backup, except the ones that describe this VM
+  local keep=""
+  for key in DATABENCH_HOST GRIST_DOMAIN MAXUN_DOMAIN DATA_DIR BACKUP_DIR; do
+    value=$(get "$key"); [ -z "$value" ] || keep+="$key=$value"$'\n'
+  done
+  cat "$new/.meta/env" > "$ENV_FILE"
+  while IFS='=' read -r key value; do
+    [ -z "$key" ] || put "$key" "$value"
+  done <<< "$keep$(cat "$new/.meta/versions")"
+  rm -rf "$new"
+  info "The data from before is in $old. Delete it when you no longer need it."
+  info "Component versions are now pinned in .env to those in the backup."
+  info "Remove the *_TAG lines there to get newer ones with the next upgrade."
+  cmd_setup
+}
+
+cmd_compose() { need_root compose "$@"; compose "$@"; }
+
+usage() { sed -n '2,/^set -/p' "$SELF" | sed '$d; s/^# \{0,1\}//'; }
+
+main() {
+  local cmd=${1:-help}
+  [ $# -eq 0 ] || shift
+  case $cmd in
+    setup|connect|update|upgrade|status|sync|user|logs|backup|restore|compose) "cmd_$cmd" "$@" ;;
+    help|-h|--help) usage ;;
+    *) usage >&2; die "Unknown command: $cmd" ;;
+  esac
+}
+
+# On one line, so bash has read it all before an update replaces this file
+main "$@"; exit

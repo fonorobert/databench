@@ -1,0 +1,10 @@
+[Unit]
+Description=Sync Maxun results into Grist
+Wants=network-online.target
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/maxun2grist.env
+ExecStart=/usr/bin/python3 /usr/local/bin/maxun2grist.py
+DynamicUser=yes

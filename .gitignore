@@ -1,0 +1,22 @@
+# Local settings and secrets
+.env
+.env.*
+!.env.example
+compose.override.yml
+
+# Backups and database dumps, in case one is copied here
+*.tar
+*.tar.gz
+*.sql
+*.dump
+
+# Python
+__pycache__/
+*.pyc
+
+# Editors and OS
+.idea/
+.vscode/
+*.swp
+*~
+.DS_Store

@@ -1,0 +1,8 @@
+[Unit]
+Description=Back up databench
+After=docker.service
+
+[Service]
+Type=oneshot
+# Filled in by "databench setup". Waits while a robot is running
+ExecStart=@REPO@/databench backup --wait

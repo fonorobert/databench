@@ -1,0 +1,9 @@
+[Unit]
+Description=Scheduled databench backup
+
+[Timer]
+# Filled in from BACKUP_SCHEDULE in .env by "databench setup"
+OnCalendar=@BACKUP_SCHEDULE@
+
+[Install]
+WantedBy=timers.target

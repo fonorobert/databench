@@ -1,0 +1,67 @@
+# The only way into Grist and Maxun. Every request must pass Authelia first.
+# TLS ends at your own reverse proxy or at Cloudflare, so this listens on HTTP.
+# Each site has its own port, so it doesn't matter which Host the proxy sends.
+{
+	admin off
+	auto_https off
+	servers {
+		# Take the visitor's address from the proxy in front
+		trusted_proxies static private_ranges
+	}
+}
+
+# What the visitor sees in the browser
+(public_address) {
+	header_up Host {args[0]}
+	header_up X-Forwarded-Host {args[0]}
+	header_up X-Forwarded-Proto https
+}
+
+(login) {
+	# Grist trusts this header, so never accept it from a visitor
+	request_header -Remote-*
+
+	@login path /authelia /authelia/*
+	reverse_proxy @login authelia:9091 {
+		import public_address {args[0]}
+	}
+
+	forward_auth authelia:9091 {
+		uri /authelia/api/authz/forward-auth
+		import public_address {args[0]}
+		copy_headers Remote-Email
+	}
+}
+
+# Grist
+:8484 {
+	route {
+		import login {$GRIST_DOMAIN}
+		reverse_proxy grist:8484 {
+			import public_address {$GRIST_DOMAIN}
+		}
+	}
+}
+
+# Maxun: web page, backend and stored screenshots under one address
+:8486 {
+	route {
+		import login {$MAXUN_DOMAIN}
+
+		handle_path /files/* {
+			reverse_proxy minio:9000
+		}
+
+		# /proxy itself is a page, the paths below it belong to the backend
+		@backend path /api /api/* /api-docs /api-docs/* /auth/* /proxy/* /record/* /socket.io/* /storage/* /webhook/* /workflow/*
+		handle @backend {
+			reverse_proxy backend:8080 {
+				import public_address {$MAXUN_DOMAIN}
+			}
+		}
+
+		handle {
+			reverse_proxy frontend:5173
+		}
+	}
+}
