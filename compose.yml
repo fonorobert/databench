@@ -27,7 +27,7 @@ services:
       # Recreates the container when a file in gateway/ changes
       databench.config: ${GATEWAY_CONFIG_HASH:-}
     networks: [edge, login, grist, web]
-    depends_on: [authelia, grist, web-browser]
+    depends_on: [authelia]   # the other two can be stopped or uninstalled
 
   authelia:
     <<: *defaults
@@ -70,6 +70,7 @@ services:
 
   grist:
     <<: *defaults
+    profiles: [grist]
     image: gristlabs/grist:${GRIST_TAG:-stable}
     ports:
       # For the sync script on this VM only. Never publish this wider: whoever
@@ -106,6 +107,7 @@ services:
   # no login of its own, so never publish its port.
   web-browser:
     <<: *defaults
+    profiles: [scraper]
     networks: [web]
     image: lscr.io/linuxserver/chromium:${WEB_BROWSER_TAG:-latest}
     volumes:

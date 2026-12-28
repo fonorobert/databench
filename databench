@@ -3,6 +3,9 @@
 #
 #   databench setup            install or repair everything, and apply changes to .env
 #   databench connect          enter the API key and turn on the scheduled sync
+#   databench stop [grist|scraper]        stop everything, or one part, until you start it again
+#   databench start [grist|scraper]       start it again; also brings back an uninstalled part
+#   databench uninstall [grist|scraper]   remove everything, or one part; asks before deleting data
 #   databench user add EMAIL [NAME]   let someone sign in to Grist (the browser is only for you)
 #   databench user list | remove EMAIL | password EMAIL | code
 #   databench update           get the newest version of this repo and apply it
@@ -40,6 +43,13 @@ need_root() {
   [ "$EUID" -eq 0 ] && return
   command -v sudo >/dev/null || die "Run this as root, or install sudo"
   exec sudo "$SELF" "$@"
+}
+
+yes_no() {  # yes_no QUESTION DEFAULT(y|n)
+  local answer hint="y/N"
+  [ "$2" = n ] || hint="Y/n"
+  read -rp "    $1 [$hint] " answer || die "Cancelled"
+  [[ ${answer:-$2} = [yY]* ]]
 }
 
 # ---------- .env ----------
@@ -126,14 +136,7 @@ Put the old .env back, or move that folder away to start from scratch"
 }
 
 # Optional settings are only asked for before the first start
-first_setup() { interactive && [ ! -d "$(get DATA_DIR /var/lib/databench)/grist" ]; }
-
-yes_no() {  # yes_no QUESTION DEFAULT(y|n)
-  local answer hint="y/N"
-  [ "$2" = n ] || hint="Y/n"
-  read -rp "    $1 [$hint] " answer || die "Cancelled"
-  [[ ${answer:-$2} = [yY]* ]]
-}
+first_setup() { interactive && [ ! -d "$(get DATA_DIR /var/lib/databench)/authelia" ]; }
 
 choose_options() {
   local token
@@ -246,9 +249,22 @@ EOF
   docker info >/dev/null 2>&1 || systemctl enable --now --quiet docker
 }
 
+# The two parts that can be stopped or uninstalled on their own. The login and
+# the gateway run whenever at least one of them does.
+state() { get "${1^^}_STATE" on; }   # state grist|scraper: on, stopped or uninstalled
+is_on() { [ "$(state "$1")" = on ]; }
+any_on() { is_on grist || is_on scraper; }
+part_name() { if [ "$1" = grist ]; then echo Grist; else echo "the web browser"; fi; }
+part_service() { if [ "$1" = grist ]; then echo grist; else echo web-browser; fi; }
+ALL_PARTS=(--profile grist --profile scraper --profile tunnel)
+
+need_grist() { is_on grist || die "Grist is $(state grist). Run this first: databench start grist"; }
+
 compose() {
   local profile=()
   [ -z "$(get CLOUDFLARE_TUNNEL_TOKEN)" ] || profile=(--profile tunnel)
+  if is_on grist; then profile+=(--profile grist); fi
+  if is_on scraper; then profile+=(--profile scraper); fi
   GATEWAY_CONFIG_HASH=$(cat "$REPO"/gateway/* | sha256sum | cut -c1-16) \
     docker compose --project-directory "$REPO" "${profile[@]}" "$@"
 }
@@ -266,7 +282,10 @@ check_ports() {
 }
 
 start_services() {
-  say "Starting Grist and the web browser"
+  any_on || return 0
+  if is_on grist && is_on scraper; then say "Starting Grist and the web browser"
+  elif is_on grist; then say "Starting Grist"
+  else say "Starting the web browser"; fi
   local data; data=$(get DATA_DIR /var/lib/databench)
   [ -d "$data" ] || info "The first time downloads about 2 GB, so this can take a while."
   install -d -m 700 "$data" "$data/authelia"
@@ -298,6 +317,7 @@ sandbox_error() {
 }
 
 check_sandbox() {
+  is_on grist || return 0
   local error
   say "Testing Grist's formula sandbox"
   error=$(sandbox_error)
@@ -341,21 +361,37 @@ EOF
     sed "s|@BACKUP_SCHEDULE@|$backup|" "$REPO/systemd/databench-backup.timer" > /etc/systemd/system/databench-backup.timer
   fi
   systemctl daemon-reload
-  if [ "$backup" != off ]; then
-    systemctl enable --quiet databench-backup.timer
-    systemctl restart databench-backup.timer
-    info "Scheduled backup is on ($backup)"
+  set_timers
+}
+
+# Turns each timer on or off, to match what is running
+set_timers() {
+  if [ -e /etc/systemd/system/databench-backup.timer ]; then
+    # With everything stopped, new backups would only push out older ones
+    set_timer backup "$(get BACKUP_SCHEDULE '*-*-* 03:40')" any_on
   fi
-  if connected; then
-    systemctl enable --quiet databench-sync.timer
-    systemctl restart databench-sync.timer
-    info "Scheduled sync is on ($schedule)"
+  set_timer sync "$(get SYNC_SCHEDULE '*:0/5')" can_sync
+}
+can_sync() { connected && is_on grist && [ "$(state scraper)" != uninstalled ]; }
+
+set_timer() {  # set_timer NAME SCHEDULE CONDITION
+  if "$3"; then
+    systemctl enable --quiet "databench-$1.timer"
+    systemctl restart "databench-$1.timer"
+    info "Scheduled $1 is on ($2)"
+  else
+    systemctl disable --quiet --now "databench-$1.timer"
+    info "Scheduled $1 is off"
   fi
 }
 
 show_urls() {
-  info "Grist: https://$(get GRIST_DOMAIN)"
-  info "Web browser: https://$(get BROWSER_DOMAIN)"
+  show_url grist "Grist" "$(get GRIST_DOMAIN)"
+  show_url scraper "Web browser" "$(get BROWSER_DOMAIN)"
+}
+show_url() {  # show_url PART LABEL DOMAIN
+  if is_on "$1"; then info "$2: https://$3"
+  else info "$2: $(state "$1"). To get it back: databench start $1"; fi
 }
 
 # databench used Maxun for scraping before. Its data stays, in case you want it back
@@ -383,6 +419,11 @@ cmd_setup() {
   remove_maxun
   check_sandbox
   install_sync
+  if ! is_on grist; then
+    say "Done"
+    show_urls
+    return
+  fi
   if ! connected; then
     if interactive; then
       cmd_connect
@@ -454,9 +495,10 @@ print(spaces[0]["id"] if spaces else "", docs[0] if docs else "")' <<< "$spaces"
 cmd_connect() {
   need_root connect "$@"
   [ -f "$ENV_FILE" ] || die "Run this first: ./databench setup"
+  need_grist
   say "Make Grist and the web browser reachable"
   check_domain "$(get GRIST_DOMAIN)" 8484
-  check_domain "$(get BROWSER_DOMAIN)" 8486
+  if is_on scraper; then check_domain "$(get BROWSER_DOMAIN)" 8486; fi
   say "Connect Grist"
   info "Open https://$(get GRIST_DOMAIN) and sign in as $(get GRIST_EMAIL)."
   if [ "$(get LOGIN_POLICY)" = two_factor ] && [ -z "$(get SMTP_ADDRESS)" ]; then
@@ -552,7 +594,7 @@ print(f"$scrypt$ln=16,r=8,p=1${b64(salt)}${b64(key)}")'
 }
 
 # Authelia keeps sessions in memory. The gateway holds open documents' connections
-end_sessions() { compose restart authelia gateway >/dev/null 2>&1; }
+end_sessions() { any_on || return 0; compose restart authelia gateway >/dev/null 2>&1; }
 
 cmd_user() {
   need_root user "$@"
@@ -616,17 +658,20 @@ run_sync() (
 
 cmd_sync() {
   need_root sync "$@"
+  need_grist
   connected || die "Run this first: databench connect"
   run_sync "$@"
 }
 
 cmd_status() {
   need_root status
-  [ -f "$ENV_FILE" ] || die "Not set up yet. Run: ./databench setup"
+  need_installed
   say "Services"
   compose ps -a --format 'table {{.Service}}\t{{.Status}}\t{{.Image}}'
   say "Sync"
-  if connected; then
+  if ! is_on grist; then
+    info "Off, because Grist is $(state grist)"
+  elif connected; then
     info "Next run:    $(systemctl list-timers --all --no-pager --legend=no databench-sync.timer | awk '{print $2, $3, $4}')"
     info "Last result: $(systemctl show -p Result --value databench-sync.service)"
     journalctl -u databench-sync.service -n 5 --no-pager -o cat 2>/dev/null | sed 's/^/    /' || true
@@ -635,7 +680,8 @@ cmd_status() {
   fi
   say "Storage"
   info "Data:    $(du -sh "$(get DATA_DIR /var/lib/databench)" 2>/dev/null | cut -f1)"
-  info "Next backup: $(systemctl list-timers --all --no-pager --legend=no databench-backup.timer | awk '{print $2, $3, $4}')"
+  local next; next=$(systemctl list-timers --no-pager --legend=no databench-backup.timer | awk '{print $2, $3, $4}')
+  info "Next backup: ${next:-off}"
   info "Last scheduled backup: $(systemctl show -p Result --value databench-backup.service)"
   info "Backups: $(find "$(get BACKUP_DIR /var/backups/databench)" -name 'databench-*.tar.gz' 2>/dev/null | wc -l)"
   say "Addresses"
@@ -646,6 +692,165 @@ cmd_logs() {
   need_root logs "$@"
   if [ "${1:-}" = sync ]; then exec journalctl -u databench-sync.service -n 100 -f; fi
   compose logs --tail 100 -f "$@"
+}
+
+# ---------- Stopping, starting and uninstalling ----------
+
+parts() {  # parts COMMAND [PART]; sets PARTS
+  case ${2:-} in
+    "") PARTS=(grist scraper) ;;
+    grist) PARTS=(grist) ;;
+    scraper|browser|web-browser) PARTS=(scraper) ;;
+    *) die "Usage: databench $1 [grist|scraper]" ;;
+  esac
+  [ $# -le 2 ] || die "Usage: databench $1 [grist|scraper]"
+}
+
+need_installed() {
+  [ -f "$ENV_FILE" ] && [ -e /usr/local/bin/databench ] || die "databench isn't installed. Run: ./databench setup"
+}
+
+# Stops what is no longer on. The login and gateway go last, with the last part
+stop_services() {
+  local part services=()
+  if any_on; then
+    for part in grist scraper; do is_on "$part" || services+=("$(part_service "$part")"); done
+    [ ${#services[@]} -gt 0 ] || return 0
+  fi
+  compose "${ALL_PARTS[@]}" stop "${services[@]}" >/dev/null 2>&1 || die "Couldn't stop everything. Look at: databench status"
+}
+
+cmd_stop() {
+  parts stop "$@"
+  need_root stop "$@"
+  need_installed
+  local part stopped=0
+  for part in "${PARTS[@]}"; do
+    if ! is_on "$part"; then info "Already $(state "$part"): $(part_name "$part")"; continue; fi
+    say "Stopping $(part_name "$part")"
+    put "${part^^}_STATE" stopped
+    stopped=1
+  done
+  stop_services   # even if nothing changed, in case it was started by other means
+  [ "$stopped" = 1 ] || return 0
+  set_timers
+  info "It stays stopped, also after a restart of the VM. To start again: databench start${1:+ $1}"
+}
+
+cmd_start() {
+  parts start "$@"
+  need_root start "$@"
+  need_installed
+  local part reinstall=0 count=0
+  for part in "${PARTS[@]}"; do
+    if [ "$(state "$part")" = uninstalled ]; then
+      [ $# -gt 0 ] || continue   # only when asked for by name
+      reinstall=1
+    fi
+    put "${part^^}_STATE" ""
+    count=$((count + 1))
+  done
+  [ "$count" -gt 0 ] || die "Both parts are uninstalled. Name the one you want back: databench start grist, or: databench start scraper"
+  if [ "$reinstall" = 1 ]; then cmd_setup; return; fi
+  start_services
+  set_timers
+  say "Started"
+  show_urls
+  if is_on grist && ! connected; then info "To finish connecting Grist, run: databench connect"; fi
+}
+
+cmd_uninstall() {
+  local arg yes=0 delete=0 names=()
+  for arg in "$@"; do
+    case $arg in
+      --yes) yes=1 ;;
+      --delete-data) delete=1 ;;
+      *) names+=("$arg") ;;
+    esac
+  done
+  parts uninstall "${names[@]}"
+  need_root uninstall "$@"
+  [ -f "$ENV_FILE" ] || die "databench isn't installed"
+  [ "$yes" = 1 ] || interactive || die "Add --yes to uninstall without being asked. Data is kept unless you also add --delete-data"
+
+  local data backups all=1 folders=() folder part newest
+  data=$(get DATA_DIR /var/lib/databench)
+  backups=$(get BACKUP_DIR /var/backups/databench)
+  [ -z "$(path_problem "$data")" ] || die "DATA_DIR in .env isn't a usable folder: $data"
+  if [ ${#names[@]} -gt 0 ]; then
+    all=0
+    folders=("$data/$(part_service "${PARTS[0]}")")
+  else
+    # Only databench's own folders, as DATA_DIR may be a disk with more on it.
+    # The last ones come from restores, and from Maxun, which it used before
+    for folder in $DATA_FOLDERS .meta .restoring postgres minio; do folders+=("$data/$folder"); done
+    for folder in "$data"/before-restore-*; do folders+=("$folder"); done
+  fi
+
+  if [ "$all" = 1 ]; then say "Uninstalling databench: Grist, the web browser, the login and the sync"
+  else say "Uninstalling $(part_name "${PARTS[0]}")"; fi
+  if [ "$yes" = 0 ]; then
+    yes_no "Continue? The next question is about your data" n || die "Cancelled. Nothing was changed"
+    if [ "$delete" = 0 ]; then
+      newest=$(find "$backups" -maxdepth 1 -name 'databench-*.tar.gz' 2>/dev/null | sort | tail -n 1)
+      info "Data to keep or delete:"
+      for folder in "${folders[@]}"; do [ ! -d "$folder" ] || info "  $folder ($(du -sh "$folder" | cut -f1))"; done
+      info "Newest backup: ${newest:-none}"
+      read -rp "    To delete this data for good, type delete. To keep it, press Enter: " arg || die "Cancelled. Nothing was changed"
+      [ "$arg" != delete ] || delete=1
+    fi
+  fi
+
+  if [ "$all" = 1 ]; then
+    for part in databench-sync databench-backup; do
+      systemctl disable --quiet --now "$part.timer" 2>/dev/null || true
+      systemctl stop "$part.service" 2>/dev/null || true
+      rm -f "/etc/systemd/system/$part.service" "/etc/systemd/system/$part.timer"
+    done
+    systemctl daemon-reload
+    systemctl reset-failed 'databench-*' 2>/dev/null || true
+    compose "${ALL_PARTS[@]}" down --remove-orphans --rmi all >/dev/null 2>&1 || true
+    [ -z "$(docker ps -aq --filter label=com.docker.compose.project=databench)" ] || die "Some containers couldn't be removed. Nothing was deleted from $data"
+    rm -f "$SYNC_ENV" /usr/local/bin/scrape2grist.py /usr/local/bin/databench
+    for part in "${PARTS[@]}"; do put "${part^^}_STATE" ""; done
+  else
+    part=${PARTS[0]}
+    local service image
+    service=$(part_service "$part")
+    image=$(compose "${ALL_PARTS[@]}" ps -aq "$service" | xargs -r docker inspect -f '{{.Image}}')
+    put "${part^^}_STATE" uninstalled
+    set_timers
+    compose "${ALL_PARTS[@]}" rm -sf "$service" >/dev/null 2>&1 || true
+    [ -z "$(docker ps -aq --filter label=com.docker.compose.project=databench --filter "label=com.docker.compose.service=$service")" ] ||
+      die "Its container couldn't be removed. Nothing was deleted from $data"
+    [ -z "$image" ] || docker image rm -f "$image" >/dev/null 2>&1 || true   # something else may use it
+    stop_services
+  fi
+
+  if [ "$delete" = 1 ]; then
+    rm -rf -- "${folders[@]}"
+    if [ "$all" = 1 ]; then rmdir "$data" 2>/dev/null || true; fi
+    if [[ " ${PARTS[*]} " = *" grist "* ]]; then put GRIST_API_KEY ""; put GRIST_CONTROL_DOC ""; fi   # they were in that data
+    info "Deleted its data"
+    if [ "$all" = 0 ] && compgen -G "$data/before-restore-*" >/dev/null; then
+      info "Earlier restores left copies in $data/before-restore-*. Delete those yourself if you don't need them"
+    fi
+  else
+    info "Kept its data in $data"
+  fi
+  [ ! -d "$backups" ] || info "Kept the backups in $backups. They contain your data and secrets"
+
+  if [ "$all" = 1 ]; then
+    say "Uninstalled"
+    info "To install again: $SELF setup"
+    if [ "$delete" = 1 ]; then info "Your settings are still in $ENV_FILE. To remove those too, delete $REPO"
+    else info "Keep $ENV_FILE: without its secrets, the data can't be used again"; fi
+    info "Docker itself is still installed, as other programs may use it."
+  else
+    say "Uninstalled $(part_name "$part")"
+    any_on || info "Nothing is running now. To remove the rest too: databench uninstall"
+    info "To install it again: databench start $part"
+  fi
 }
 
 # ---------- Updating ----------
@@ -663,6 +868,7 @@ cmd_update() {
 cmd_upgrade() {
   need_root upgrade "$@"
   [ -f "$ENV_FILE" ] || die "Run this first: ./databench setup"
+  any_on || die "Everything is stopped. Run this first: databench start"
   local key default tag
   say "Downloading the newest component versions"
   while read -r key _ default; do
@@ -682,7 +888,7 @@ cmd_upgrade() {
 }
 
 wanted_images() { compose config --images | xargs docker image inspect -f '{{.Id}}' | sort -u; }
-running_images() { compose ps -aq | xargs -r docker inspect -f '{{.Image}}' | sort -u; }
+running_images() { compose ps -q | xargs -r docker inspect -f '{{.Image}}' | sort -u; }
 
 # ---------- Backups ----------
 
@@ -690,7 +896,7 @@ running_images() { compose ps -aq | xargs -r docker inspect -f '{{.Image}}' | so
 running_versions() {
   local key service default id digest tag
   while read -r key service default; do
-    id=$(compose ps -aq "$service" 2>/dev/null | xargs -r docker inspect -f '{{.Image}}') || true   # no tunnel
+    id=$(compose "${ALL_PARTS[@]}" ps -aq "$service" 2>/dev/null | xargs -r docker inspect -f '{{.Image}}') || true   # no tunnel
     [ -n "$id" ] || continue
     digest=$(docker image inspect -f '{{range .RepoDigests}}{{println .}}{{end}}' "$id" | sed -n 's/.*@//p' | tail -n 1)
     tag=$(get "$key" "$default")
@@ -700,6 +906,7 @@ running_versions() {
 
 resume_services() {
   local n
+  any_on || return 0
   compose unpause authelia >/dev/null 2>&1 || true
   compose unpause web-browser >/dev/null 2>&1 || true
   compose start >/dev/null 2>&1 || return 1
@@ -728,7 +935,7 @@ cmd_backup() {
   say "Backing up (Grist stops until it's done)"
   # Whatever happens, start the same containers again
   trap 'rm -f "$BACKUP_FILE.part"; resume_services || true' EXIT
-  compose stop grist >/dev/null 2>&1
+  if is_on grist; then compose stop grist >/dev/null 2>&1; fi
   # Freezing the login instead of stopping it keeps everyone signed in
   compose pause authelia >/dev/null 2>&1 || true
   # Likewise, a scrape in the web browser goes on afterwards
@@ -768,7 +975,7 @@ cmd_restore() {
   install -d -m 700 "$new"
   tar -C "$new" -xzpf "$file" --numeric-owner || { rm -rf "$new"; die "Couldn't unpack the backup. Nothing was changed"; }
   say "Restoring"
-  compose down >/dev/null 2>&1 || die "Couldn't stop the services. Nothing was changed"
+  compose "${ALL_PARTS[@]}" down >/dev/null 2>&1 || die "Couldn't stop the services. Nothing was changed"
   old=$data/before-restore-$(date +%Y%m%d-%H%M%S)
   install -d -m 700 "$old"
   install -m 600 "$ENV_FILE" "$old/env"
@@ -781,7 +988,8 @@ cmd_restore() {
   done
 
   # Settings come from the backup, except the ones that describe this VM
-  local keep=""
+  local keep="" grist scraper
+  grist=$(get GRIST_STATE) scraper=$(get SCRAPER_STATE)
   for key in DATABENCH_HOST GRIST_DOMAIN BROWSER_DOMAIN DATA_DIR BACKUP_DIR; do
     value=$(get "$key"); [ -z "$value" ] || keep+="$key=$value"$'\n'
   done
@@ -789,6 +997,8 @@ cmd_restore() {
   while IFS='=' read -r key value; do
     [ -z "$key" ] || put "$key" "$value"
   done <<< "$keep$(cat "$new/.meta/versions")"
+  put GRIST_STATE "$grist"   # what was stopped or uninstalled here stays that way
+  put SCRAPER_STATE "$scraper"
   rm -rf "$new"
   info "The data from before is in $old. Delete it when you no longer need it."
   info "Component versions are now pinned in .env to those in the backup."
@@ -804,7 +1014,7 @@ main() {
   local cmd=${1:-help}
   [ $# -eq 0 ] || shift
   case $cmd in
-    setup|connect|update|upgrade|status|sync|user|logs|backup|restore|compose) "cmd_$cmd" "$@" ;;
+    setup|connect|start|stop|uninstall|update|upgrade|status|sync|user|logs|backup|restore|compose) "cmd_$cmd" "$@" ;;
     help|-h|--help) usage ;;
     *) usage >&2; die "Unknown command: $cmd" ;;
   esac
