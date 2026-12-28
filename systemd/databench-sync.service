@@ -1,0 +1,14 @@
+[Unit]
+Description=Sync scraped files into Grist
+Wants=network-online.target
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/databench-sync.env
+ExecStart=/usr/bin/python3 /usr/local/bin/scrape2grist.py
+DynamicUser=yes
+# The data folder is closed to this user, so only show it the browser's part.
+# Filled in by "databench setup"
+BindReadOnlyPaths=@DATA_DIR@/web-browser:/run/scrapes
+Environment=SCRAPES_DIR=/run/scrapes/Desktop

@@ -1,30 +1,30 @@
 #!/usr/bin/env python3
-"""maxun2grist: copy the latest Maxun results into Grist, driven by a Grist table.
+"""scrape2grist: copy scraped CSV files into Grist, driven by a Grist table.
 
-  maxun2grist.py                 sync every enabled row of the Sync table
-  maxun2grist.py --only NAME     sync one row (by its name column)
-  maxun2grist.py --force         sync again even if the run was already loaded
-  maxun2grist.py --dry-run       show what would be sent, write nothing
-  maxun2grist.py --robots        list Maxun robots and their IDs
-  maxun2grist.py --init          create the Sync table, or add columns it is missing
+  scrape2grist.py                 sync every enabled row of the Sync table
+  scrape2grist.py --only NAME     sync one row (by its name column)
+  scrape2grist.py --force         load the newest file again
+  scrape2grist.py --dry-run       show what would be sent, write nothing
+  scrape2grist.py --files         list the downloaded files
+  scrape2grist.py --init          create the Sync table, or add columns it is missing
 
 Settings come from environment variables:
-  GRIST_URL  GRIST_API_KEY  GRIST_CONTROL_DOC  MAXUN_URL  MAXUN_API_KEY
-  MAXUN_TZ (optional, default UTC: the time zone of Maxun's container)
+  GRIST_URL  GRIST_API_KEY  GRIST_CONTROL_DOC
+  SCRAPES_DIR (where the web browser saves its downloads)
 
-With history ticked in the Sync table, every changed value is also logged to
-<target_table>_history, and all runs since the last sync are loaded in order.
+A row of the Sync table loads the files named after its sitemap in Web Scraper:
+cars.csv, "cars (1).csv" and so on. With history ticked, every changed value is
+also logged to <target_table>_history, and all new files are loaded in order.
 """
-import argparse, json, os, re, sys, time
+import argparse, csv, io, json, os, re, stat, sys, time
 import urllib.error, urllib.parse, urllib.request
-from datetime import datetime
-from zoneinfo import ZoneInfo
+from datetime import datetime, timezone
 
 SYNC_TABLE = "Sync"
 SYNC_COLUMNS = [
-    ("name", "Text"), ("enabled", "Bool"), ("robot_id", "Text"),
+    ("name", "Text"), ("enabled", "Bool"), ("sitemap", "Text"),
     ("target_doc", "Text"), ("target_table", "Text"), ("match_on", "Text"),
-    ("list_name", "Text"), ("mapping", "Text"), ("history", "Bool"),
+    ("mapping", "Text"), ("history", "Bool"),
     # Written by this script:
     ("last_run_id", "Text"), ("last_sync", "DateTime:UTC"),
     ("rows_sent", "Int"), ("status", "Text"),
@@ -73,71 +73,57 @@ def grist(method, path, body=None):
                 {"Authorization": f"Bearer {env('GRIST_API_KEY')}"}, body)
 
 
-def maxun(path):
-    return call("GET", f"{env('MAXUN_URL')}/api/{path}", {"x-api-key": env("MAXUN_API_KEY")})
+# ---------- Scraped files ----------
 
-
-# ---------- Maxun side ----------
-
-def parse_time(text):
-    """Maxun stores times as text such as '12/27/2026, 6:00:00 PM'."""
-    text = re.sub(r"\s+", " ", str(text or "")).strip()
-    for fmt in ("%m/%d/%Y, %I:%M:%S %p", "%m/%d/%Y, %H:%M:%S", "%d/%m/%Y, %H:%M:%S"):
-        try:
-            return datetime.strptime(text, fmt)
-        except ValueError:
-            pass
+def scraped_files():
+    """All downloaded CSV files, oldest first."""
+    # The web browser opens strangers' pages, so don't let a link it left behind
+    # lead anywhere else on this machine.
     try:
-        return datetime.fromisoformat(text.replace("Z", "+00:00")).replace(tzinfo=None)
-    except ValueError:
-        raise SyncError(f"Can't read the run time {text!r} from Maxun")
+        folder = os.open(env("SCRAPES_DIR"), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        return []                                   # nothing downloaded yet
+    files = []
+    try:
+        for name in os.listdir(folder):
+            info = os.stat(name, dir_fd=folder, follow_symlinks=False)
+            if name.lower().endswith(".csv") and stat.S_ISREG(info.st_mode):
+                when = datetime.fromtimestamp(info.st_mtime, timezone.utc)
+                files.append({"file": name, "when": int(info.st_mtime),
+                              "sitemap": re.sub(r"( \(\d+\))?\.csv$", "", name, flags=re.I),
+                              "id": f"{when:%Y-%m-%d %H:%M:%S.%f} {name}"})
+    finally:
+        os.close(folder)
+    return sorted(files, key=lambda f: f["id"])
 
 
-def run_epoch(run):
-    zone = ZoneInfo(os.environ.get("MAXUN_TZ", "").strip() or "UTC")
-    return int(parse_time(run.get("finishedAt")).replace(tzinfo=zone).timestamp())
-
-
-def pending_runs(robot_id, last_run_id, history, force):
-    """Runs still to load, oldest first. Without history only the latest matters."""
-    runs = maxun(f"robots/{urllib.parse.quote(robot_id)}/runs")["runs"]["items"]
-    good = sorted((r for r in runs if r.get("status") == "success"), key=run_epoch)
-    if not good:
-        raise SyncError(f"No successful runs yet ({len(runs)} in total)")
+def pending_files(sitemap, last_id, history, force):
+    """Files still to load, oldest first. Without history only the newest matters."""
+    files = [f for f in scraped_files() if f["sitemap"].lower() == sitemap.lower()]
+    if not files:
+        if last_id:
+            return []                               # loaded before, and cleaned up since
+        raise SyncError(f"No file called {sitemap}.csv yet. Download it as CSV in Web Scraper")
     if force:
-        return good[-1:]
-    ids = [r["runId"] for r in good]
-    if last_run_id in ids:
-        good = good[ids.index(last_run_id) + 1:]
-    elif last_run_id:                               # last loaded run was deleted in Maxun
-        good = good[-1:]
-    return good if history else good[-1:]
+        return files[-1:]
+    if re.match(r"\d{4}-\d\d-\d\d ", last_id or ""):
+        files = [f for f in files if f["id"] > last_id]
+    return files if history else files[-1:]
 
 
-def extract_rows(run, list_name=""):
-    """Return the captured rows. Lists win; single captured texts are the fallback."""
-    data = run.get("data") or {}
-    if isinstance(data, list):                      # shape shown in Maxun's older docs
-        return [r for r in data if isinstance(r, dict)]
-    for key in ("listData", "textData"):
-        captured = data.get(key) or {}
-        if isinstance(captured, list):
-            groups = {"": captured}
-        else:
-            groups = {k: v for k, v in captured.items() if isinstance(v, list)}
-            if captured and not groups:             # one flat row
-                groups = {"": [captured]}
-        groups = {k: [r for r in v if isinstance(r, dict)] for k, v in groups.items()}
-        groups = {k: v for k, v in groups.items() if v}
-        if list_name and list_name in groups:
-            return groups[list_name]
-        if groups and not list_name:
-            if len(groups) > 1:
-                raise SyncError(f"Robot captured several lists, set list_name to one of: {', '.join(groups)}")
-            return next(iter(groups.values()))
-    if list_name:
-        raise SyncError(f"No list called {list_name!r} in the latest run")
-    return []
+def read_rows(file):
+    folder = os.open(env("SCRAPES_DIR"), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        handle = os.open(file["file"], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+    finally:
+        os.close(folder)
+    with open(handle, "rb") as f:
+        text = f.read().decode("utf-8-sig", errors="replace")
+    csv.field_size_limit(10 ** 8)
+    # Web Scraper's own columns, which change on every run
+    own = ("web_scraper_order", "web_scraper_start_url")
+    return [{k: v for k, v in row.items() if k and k.replace("-", "_") not in own}
+            for row in csv.DictReader(io.StringIO(text, newline=""))]
 
 
 # ---------- Grist side ----------
@@ -261,7 +247,9 @@ def put_records(doc, table, records):
 
 def sync_one(cfg, args, save):
     """Sync one row of the Sync table. save() writes progress back to that row."""
-    for field in ("robot_id", "target_doc", "target_table", "match_on"):
+    if cfg.get("robot_id") and not cfg.get("sitemap"):
+        raise SyncError("This row was for Maxun. Fill in sitemap, or untick enabled")
+    for field in ("sitemap", "target_doc", "target_table", "match_on"):
         if not str(cfg.get(field) or "").strip():
             raise SyncError(f"{field} is empty")
     try:
@@ -271,14 +259,13 @@ def sync_one(cfg, args, save):
         raise SyncError('mapping must be a JSON object, e.g. {"cim": "title"}')
 
     history = bool(cfg.get("history"))
-    runs = pending_runs(cfg["robot_id"].strip(), cfg.get("last_run_id"), history, args.force)
+    runs = pending_files(cfg["sitemap"].strip(), cfg.get("last_run_id"), history, args.force)
     if not runs:
-        print("  no new run")
+        print("  no new file")
         return
     if args.dry_run:
         runs = runs[-1:]
-    list_name = (cfg.get("list_name") or "").strip()
-    loads = [(run, rename_fields(extract_rows(run, list_name), mapping)) for run in runs]
+    loads = [(run, rename_fields(read_rows(run), mapping)) for run in runs]
     every_row = [row for _, rows in loads for row in rows]
     if every_row:                                   # a new table gets the fields of all runs
         columns = ensure_table(cfg["target_doc"].strip(), cfg["target_table"].strip(), every_row, args.dry_run)
@@ -286,12 +273,12 @@ def sync_one(cfg, args, save):
         if rows:
             load_run(cfg, args, run, rows, columns, history, save)
         elif run is runs[-1]:
-            raise SyncError("Latest run captured 0 rows. The site may have changed or blocked the robot")
+            raise SyncError("The newest file has no rows. The site may have changed or blocked the scraper")
 
 
 def load_run(cfg, args, run, rows, columns, history, save):
     doc, table = cfg["target_doc"].strip(), cfg["target_table"].strip()
-    when = run_epoch(run)
+    when = run["when"]
     records, ignored, no_key = build_records(rows, columns, cfg["match_on"], when)
     if not records:
         raise SyncError(f"None of the {len(rows)} rows has a value for match_on ({cfg['match_on']})")
@@ -308,7 +295,7 @@ def load_run(cfg, args, run, rows, columns, history, save):
     if history:
         history_table = ensure_history(doc, table)
         current = grist("GET", f"{doc}/tables/{table}/records")["records"]
-        changes = find_changes(records, current, columns, run["runId"], when)
+        changes = find_changes(records, current, columns, run["id"], when)
         # Log first: if the next step fails, a retry finds the same changes and
         # overwrites the same log rows instead of losing or doubling them.
         put_records(doc, history_table, changes)
@@ -316,7 +303,7 @@ def load_run(cfg, args, run, rows, columns, history, save):
     put_records(doc, table, records)
     status = "; ".join(["OK"] + notes)
     print(f"  {len(records)} rows, {status}")
-    save({"last_run_id": run["runId"], "last_sync": int(time.time()),
+    save({"last_run_id": run["id"], "last_sync": int(time.time()),
           "rows_sent": len(records), "status": status})
 
 
@@ -334,17 +321,17 @@ def init_control(doc):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Copy the latest Maxun results into Grist")
+    ap = argparse.ArgumentParser(description="Copy scraped CSV files into Grist")
     ap.add_argument("--only", metavar="NAME")
     ap.add_argument("--force", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
-    ap.add_argument("--robots", action="store_true")
+    ap.add_argument("--files", action="store_true")
     ap.add_argument("--init", action="store_true")
     args = ap.parse_args()
 
-    if args.robots:
-        for r in maxun("robots")["robots"]["items"]:
-            print(f"{r['id']}  {r['name']}")
+    if args.files:
+        for f in scraped_files():
+            print(f"{f['id'][:16]}  sitemap {f['sitemap']}  ({f['file']})")
         return 0
     control = env("GRIST_CONTROL_DOC")
     if args.init:
