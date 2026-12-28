@@ -74,6 +74,7 @@ The [playbook](docs/playbook.md) goes through a whole project: following links s
 
 - **The tab on the left edge** opens a panel with extra keys, the clipboard, and **Files**, where you can download your CSV files to the device.
 - **The button at the bottom right** opens the on-screen keyboard.
+- The picture is sent as images, as an iPad got stuck on video. This can use over 1 MB a second while the page changes, so mind mobile data.
 - On an iPhone, hold it sideways. It's fine for starting or checking a scrape, but tight for setting one up.
 
 ## Coming from the version with Maxun
@@ -160,6 +161,9 @@ After the setup, `databench` works from any folder.
 | `databench sync` | Syncs now. Takes the options of `scrape2grist.py`: `--only cars --dry-run` previews one, `--files` lists the downloaded files |
 | `databench setup` | Applies changes to `.env`, and repairs whatever is missing |
 | `databench connect` | Checks the API key and asks for a new one if needed |
+| `databench stop [part]` | Stops everything, or only `grist` or `scraper` |
+| `databench start [part]` | Starts it again, or brings back a part you uninstalled |
+| `databench uninstall [part]` | Removes everything, or one part, see [below](#stopping-and-uninstalling) |
 | `databench user ...` | Manages who can sign in to Grist, see above |
 | `databench update` | Pulls this repo and applies it |
 | `databench upgrade` | Backs up, then updates Grist, the browser and the login |
@@ -168,7 +172,33 @@ After the setup, `databench` works from any folder.
 | `databench logs [service]` | Follows the logs. `databench logs sync` shows the sync's |
 | `databench compose ...` | Runs any `docker compose` command on this setup |
 
-Restarting the browser stops a running scrape, so run `update`, `upgrade` and `restore` between scrapes. A backup only pauses it for a moment.
+Restarting the browser stops a running scrape, so run `stop`, `update`, `upgrade` and `restore` between scrapes. A backup only pauses it for a moment.
+
+## Stopping and uninstalling
+
+Both work for the whole setup, or for one part: `grist`, or `scraper` for the web browser.
+
+```bash
+databench stop scraper        # the web browser stops, Grist keeps running
+databench start scraper
+databench uninstall scraper
+```
+
+**What you stop stays stopped** until you start it, also after an update or a restart of the VM. While Grist is stopped, nothing is synced. While everything is stopped, there are no nightly backups either.
+
+**Uninstalling asks first, and keeps your data unless you type `delete`.** `databench start scraper` installs that part again and finds the data you kept.
+
+| | One part | Everything |
+|---|---|---|
+| Program and its download | Removed | Removed |
+| Login | Stays for the other part | Removed |
+| Sync and nightly backup | Sync is turned off | Removed |
+| Data | Your choice | Your choice |
+| Backups, `.env`, this folder, Docker | Stay | Stay |
+
+To install everything again, run `./databench setup` in this folder. If you kept the data, keep `.env` too, as it has the secrets that belong to it.
+
+In a script, add `--yes` to skip the questions. This keeps the data, unless you also add `--delete-data`.
 
 ## Changing settings
 
