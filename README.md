@@ -40,7 +40,40 @@ It asks for the VM's address, the two domains, your email, and a few choices suc
 
 It then creates the `Research hub` document with its `Sync` table, and turns on the hourly sync. To do this step later, press Enter at the prompt and run `databench connect` when you're ready.
 
-**4. Start your first project** with the [playbook](docs/playbook.md).
+**4. Set up your first sync,** as described next.
+
+## Syncing something new
+
+Keep `Research hub` for the `Sync` table, and make a separate Grist document for each project. Data you want to link with formulas has to be in the same document, so put several robots into one document if they belong together, each with its own table.
+
+1. **In Maxun,** create a robot that captures a list, including each item's link as `url`. Run it once, then schedule it.
+2. **In Grist,** create a document for the project and copy its document ID from the document's settings.
+3. **On the VM,** run `databench sync --robots` to see your robots' IDs.
+4. **In `Research hub`,** add a row to `Sync`:
+
+   | Column | What to enter | Example |
+   |---|---|---|
+   | `name` | Any label | `cars` |
+   | `robot_id` | The robot's ID from step 3 | |
+   | `target_doc` | The document's ID from step 2 | |
+   | `target_table` | The table to fill, starting with a capital. Created if missing | `Listings_raw` |
+   | `match_on` | The field that identifies an item, so later runs update its row instead of adding another. Separate several with commas | `url` |
+   | `history` | Tick to log every changed value. Best done before the first sync | ✓ |
+   | `enabled` | Tick to include it in the hourly sync | ✓ |
+
+   Leave `list_name` and `mapping` empty unless the robot captures several lists, or you want to rename or drop fields. The sync fills in the remaining columns.
+5. **On the VM,** preview it, then sync:
+
+   ```bash
+   databench sync --only cars --dry-run
+   databench sync --only cars
+   ```
+
+From then on, each new run is picked up within the hour. The `status` column shows how the last sync went. To pause a sync, untick `enabled`.
+
+In the new table, don't edit the scraped columns, as the next sync overwrites them. Columns you add yourself are left alone.
+
+The [playbook](docs/playbook.md) goes through a whole project: cleaning up values, linking other sources, using the history, and what to do when a sync fails.
 
 ## Making it reachable
 
