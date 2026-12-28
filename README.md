@@ -1,23 +1,20 @@
 # databench
 
-A self-hosted research workbench: scrape sites with [Maxun](https://github.com/getmaxun/maxun), and work with the results in [Grist](https://github.com/gristlabs/grist-core). This repo installs both on one VM, puts a login in front of Grist so you can use it from anywhere with friends, syncs them on a schedule, and keeps them up to date.
+A self-hosted research workbench: scrape sites with [Maxun](https://github.com/getmaxun/maxun), and work with the results in [Grist](https://github.com/gristlabs/grist-core). This repo installs both on one VM, puts a login in front of both so you can use them from anywhere and share Grist with friends, syncs them on a schedule, and keeps them up to date.
 
 ```
 Maxun robot (scheduled) → maxun2grist.py (hourly) → Grist table → your formulas and notes
                                   ↑
                       Sync table in Grist (settings)
 
-Internet → your reverse proxy or Cloudflare Tunnel → login (Authelia) → Grist
-Your own network → Maxun
+Browser → your reverse proxy or Cloudflare Tunnel → login (Authelia) → Grist, Maxun
 ```
 
 ## What you need
 
 - A VM with Ubuntu LTS or Debian, used only for this. 4 cores, 8 GB RAM and 40 GB disk is a good start.
-- A domain for Grist, e.g. `grist.example.com`, with HTTPS from either your own reverse proxy or a Cloudflare Tunnel. Grist only works through this domain, also at home.
-- Free ports: 8484 (Grist's login), 5173 and 8080 (Maxun).
-
-**Keep Maxun on your own network.** Anyone who can open it can register, so never forward ports 5173 and 8080 or add them to your proxy.
+- Two domains, e.g. `grist.example.com` and `maxun.example.com`, with HTTPS from either your own reverse proxy or a Cloudflare Tunnel. Both tools only work through their domain, also at home.
+- Free ports: 8484–8487.
 
 ## Quickstart
 
@@ -30,34 +27,44 @@ cd databench
 ./databench setup
 ```
 
-It asks for the VM's address, Grist's domain, your email, and where to keep data and backups. Then it installs Docker if needed, generates the secrets, and starts everything. **Save the Grist password it shows:** it appears only once.
+It asks for the VM's address, the two domains, your email, and a few choices such as two-step login and where to keep data. Then it installs Docker if needed, generates the secrets, and starts everything. **Save the password it shows:** it appears only once.
 
-**2. Point your domain at it,** in one of the two ways under [Making Grist reachable](#making-grist-reachable).
+**2. Point your domains at it,** in one of the two ways under [Making it reachable](#making-it-reachable).
 
 **3. Paste two API keys.** The setup waits for them and shows where to find each one:
 
 | Key | Where |
 |---|---|
-| Grist | Open `https://<your domain>` → sign in → profile menu → Profile Settings → API Key → Create |
-| Maxun | Open `http://<vm>:5173` → register an account → API Key in the menu → generate |
+| Grist | Open Grist's domain → sign in → profile menu → Profile Settings → API Key → Create |
+| Maxun | Open Maxun's domain → sign in → register an account in Maxun → API Key in the menu → generate |
 
 It then creates the `Research hub` document with its `Sync` table, and turns on the hourly sync. To do this step later, press Enter at the prompt and run `databench connect` when you're ready.
 
 **4. Start your first project** with the [playbook](docs/playbook.md).
 
-## Making Grist reachable
+## Making it reachable
 
-**With your own reverse proxy:** send the domain to `http://<vm>:8484`, with websockets on. That's all it needs. For example:
+| Site | Port on the VM |
+|---|---|
+| Grist | 8484 |
+| Maxun | 8486 |
+
+Every request to these ports has to pass the login first. The other two ports only answer on the VM itself.
+
+**With your own reverse proxy:** send each domain to its port, with websockets on. For example:
 
 ```
 # Caddy
 grist.example.com {
 	reverse_proxy 192.168.1.50:8484
 }
+maxun.example.com {
+	reverse_proxy 192.168.1.50:8486
+}
 ```
 
 ```nginx
-# nginx, inside the server block that has your certificate
+# nginx, inside the server block that has your certificate. Use 8486 for Maxun
 location / {
     proxy_pass http://192.168.1.50:8484;
     proxy_http_version 1.1;
@@ -68,9 +75,13 @@ location / {
 }
 ```
 
-**With a Cloudflare Tunnel:** create a tunnel in Cloudflare's Zero Trust dashboard and copy its token. Add your domain to it as a public hostname with the service `http://gateway:8484`. Then put the token in `.env` as `CLOUDFLARE_TUNNEL_TOKEN` and run `databench setup`. To stop using it, remove the token and run the setup again.
+**With a Cloudflare Tunnel:** create a tunnel in Cloudflare's Zero Trust dashboard and copy its token. Add your domains to it as public hostnames, with the services `http://gateway:8484` for Grist and `http://gateway:8486` for Maxun. The setup asks for the token; to add it later, put it in `.env` as `CLOUDFLARE_TUNNEL_TOKEN` and run `databench setup`. To stop using the tunnel, remove the token and run the setup again.
 
-`databench connect` tells you whether the domain works.
+**To keep Maxun at home,** leave it out of the tunnel, or have your proxy accept it only from your own network. It then still needs its domain and HTTPS there.
+
+Between your proxy and the VM, traffic is plain HTTP. If you don't trust that part of the network, only let the proxy reach ports 8484 and 8486.
+
+`databench connect` tells you whether both domains work.
 
 ## Sharing Grist with friends
 
@@ -78,7 +89,7 @@ location / {
 databench user add friend@example.com Their Name
 ```
 
-This prints a password to pass on. Then share a document or workspace with the same email address in Grist. Friends see only what you share with them, and can create documents of their own.
+This prints a password to pass on. Then share a document or workspace with the same email address in Grist. Friends see only what you share with them, and can create documents of their own. They can't open Maxun, which only lets in the email you gave at setup.
 
 | Command | What it does |
 |---|---|
@@ -87,10 +98,10 @@ This prints a password to pass on. Then share a document or workspace with the s
 | `databench user remove EMAIL` | Blocks someone at once. Their documents stay |
 | `databench user code` | Shows the last login code, if you haven't set up email |
 
-- **Two-step login:** set `LOGIN_POLICY=two_factor` in `.env` and run `databench setup`. Everyone then adds an authenticator app or passkey at their next sign-in, which needs a one-time code.
+- **Two-step login:** the setup asks for this. To change it later, set `LOGIN_POLICY` to `two_factor` or `one_factor` in `.env` and run `databench setup`. Everyone adds an authenticator app at their next sign-in, which needs a one-time code.
 - **Email:** with the `SMTP_*` settings in `.env`, those codes go out by email and people can reset their own password. Without them, you read out the code from `databench user code`.
-- After a restart or a new password, everyone has to sign in again.
-- Grist's API isn't reachable from outside, as every request needs a signed-in browser. On the VM itself it's at `http://localhost:8485`.
+- After an update of the login, a restart of the VM, or a new password, everyone has to sign in again.
+- The APIs aren't reachable from outside, as every request needs a signed-in browser. On the VM itself they're at `http://localhost:8485` for Grist and `http://localhost:8487` for Maxun.
 
 ## Commands
 
@@ -110,7 +121,7 @@ After the setup, `databench` works from any folder.
 | `databench logs [service]` | Follows the logs. `databench logs sync` shows the sync's |
 | `databench compose ...` | Runs any `docker compose` command on this setup |
 
-Restarting services interrupts running robots, so run `setup`, `update`, `upgrade` and `backup` between scrapes.
+Restarting services interrupts running robots, so run `setup`, `update`, `upgrade` and `backup` between scrapes. The nightly backup waits for running robots, for up to an hour.
 
 ## Changing settings
 
@@ -133,20 +144,20 @@ A restore keeps the data it replaced in a `before-restore-<time>` folder inside 
 
 ## Backups and moving to a new VM
 
-`databench backup` stops the services for a moment and writes a file to the backup folder, by default `/var/backups/databench`. The newest five are kept. If that's on the same disk as the data, copy them elsewhere too. **Each file contains your secrets and API keys.**
+A backup runs every night at 03:40, and whenever you run `databench backup`. It stops Grist and Maxun for a moment and writes a file to the backup folder, by default `/var/backups/databench`. The newest seven are kept. To change this, set `BACKUP_SCHEDULE` and `BACKUP_KEEP` in `.env`. If that's on the same disk as the data, copy them elsewhere too. **Each file contains your secrets and API keys.**
 
-To move, run `./databench setup` on the new VM, press Enter at the API key prompt, then run `databench restore FILE`. The new VM keeps its own address and domain.
+To move, run `./databench setup` on the new VM, press Enter at the API key prompt, then run `databench restore FILE`. The new VM keeps its own address and domains.
 
 ## What's where
 
 | Path | Contents |
 |---|---|
-| `databench` | The management script |
+| `databench` | The management script. If you move the cloned folder, run `./databench setup` again |
 | `compose.yml` | All services: Grist, Maxun, the login and the tunnel |
 | `gateway/` | Settings of the login (Authelia) and the gateway that enforces it (Caddy) |
 | `.env` | Your settings and secrets. Never committed |
 | `scripts/maxun2grist.py` | The sync script. Installed to `/usr/local/bin` |
-| `systemd/` | The sync's service and timer |
+| `systemd/` | Services and timers for the sync and the nightly backup |
 | `docs/playbook.md` | How to run a research project, and troubleshooting |
 | `/var/lib/databench` | All data, unless you chose another folder |
 | `/var/backups/databench` | Backups, unless you chose another folder |

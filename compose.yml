@@ -1,4 +1,4 @@
-# Grist, Maxun, and a login in front of Grist. Settings come from .env, which "./databench setup" manages.
+# Grist, Maxun, and a login in front of both. Settings come from .env, which "./databench setup" manages.
 # For local changes, use compose.override.yml: it's loaded too, and ignored by git.
 # The Maxun services follow https://github.com/getmaxun/maxun/blob/master/docker-compose.yml
 name: databench
@@ -10,23 +10,25 @@ x-defaults: &defaults
     options: {max-size: 10m, max-file: "3"}
 
 services:
-  # --- Grist and its login ---
+  # --- Login ---
 
   # Your reverse proxy or the tunnel connects here
   gateway:
     <<: *defaults
     image: caddy:${CADDY_TAG:-2}
     ports:
-      - "8484:8484"
+      - "8484:8484"   # Grist
+      - "8486:8486"   # Maxun
     volumes:
       - ./gateway/Caddyfile:/etc/caddy/Caddyfile:ro
     environment:
       GRIST_DOMAIN: ${GRIST_DOMAIN:?run ./databench setup}
+      MAXUN_DOMAIN: ${MAXUN_DOMAIN:?run ./databench setup}
     labels: &config-label
       # Recreates the container when a file in gateway/ changes
       databench.config: ${GATEWAY_CONFIG_HASH:-}
-    networks: [edge, grist]
-    depends_on: [authelia, grist]
+    networks: [edge, login, grist, maxun]
+    depends_on: [authelia, grist, frontend]
 
   authelia:
     <<: *defaults
@@ -38,6 +40,8 @@ services:
       X_AUTHELIA_CONFIG: /etc/authelia.yml
       X_AUTHELIA_CONFIG_FILTERS: template
       GRIST_DOMAIN: ${GRIST_DOMAIN}
+      MAXUN_DOMAIN: ${MAXUN_DOMAIN}
+      OWNER: ${GRIST_EMAIL}
       LOGIN_POLICY: ${LOGIN_POLICY:-one_factor}
       SMTP_ADDRESS: ${SMTP_ADDRESS:-}
       SMTP_USERNAME: ${SMTP_USERNAME:-}
@@ -47,10 +51,12 @@ services:
       AUTHELIA_STORAGE_ENCRYPTION_KEY: ${AUTHELIA_STORAGE_KEY:?run ./databench setup}
       AUTHELIA_IDENTITY_VALIDATION_RESET_PASSWORD_JWT_SECRET: ${AUTHELIA_JWT_SECRET:?run ./databench setup}
     labels: *config-label
-    networks: [grist]
+    healthcheck:
+      interval: 5s   # the check itself comes with the image
+    networks: [login]
 
   # Only runs when CLOUDFLARE_TUNNEL_TOKEN is set. It can reach the gateway but
-  # not Grist, so a wrong setting at Cloudflare can't skip the login.
+  # not Grist or Maxun, so a wrong setting at Cloudflare can't skip the login.
   tunnel:
     <<: *defaults
     image: cloudflare/cloudflared:${CLOUDFLARED_TAG:-latest}
@@ -60,6 +66,8 @@ services:
       TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:-}
     networks: [edge]
     depends_on: [gateway]
+
+  # --- Grist ---
 
   grist:
     <<: *defaults
@@ -95,6 +103,7 @@ services:
 
   postgres:
     <<: *defaults
+    networks: [maxun]
     image: postgres:18
     environment:
       POSTGRES_USER: postgres
@@ -111,10 +120,9 @@ services:
 
   minio:
     <<: *defaults
+    networks: [maxun]
     image: pgsty/silo:RELEASE.2026-11-12T00-00-00Z
     command: server /data --console-address :9001
-    ports:
-      - "${MINIO_BIND:-127.0.0.1}:9000:9000"
     volumes:
       - ${DATA_DIR:-/var/lib/databench}/minio:/data
     environment:
@@ -123,6 +131,7 @@ services:
 
   browser:
     <<: *defaults
+    networks: [maxun]
     image: getmaxun/maxun-browser:${MAXUN_BROWSER_TAG:-latest}
     environment:
       NODE_ENV: production
@@ -147,16 +156,17 @@ services:
 
   backend:
     <<: *defaults
+    networks: [maxun]
     image: getmaxun/maxun-backend:${MAXUN_BACKEND_TAG:-latest}
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8487:8080"   # for the sync script on this VM only
     environment:
       NODE_ENV: production
       BACKEND_PORT: "8080"
-      BACKEND_URL: http://${DATABENCH_HOST:?run ./databench setup}:8080
-      VITE_BACKEND_URL: http://${DATABENCH_HOST}:8080
-      PUBLIC_URL: http://${DATABENCH_HOST}:5173
-      VITE_PUBLIC_URL: http://${DATABENCH_HOST}:5173
+      BACKEND_URL: http://localhost:8080   # its own calls, which can't pass the login
+      VITE_BACKEND_URL: https://${MAXUN_DOMAIN}
+      PUBLIC_URL: https://${MAXUN_DOMAIN}
+      VITE_PUBLIC_URL: https://${MAXUN_DOMAIN}
       JWT_SECRET: ${MAXUN_JWT_SECRET:?run ./databench setup}
       SESSION_SECRET: ${MAXUN_SESSION_SECRET:?run ./databench setup}
       ENCRYPTION_KEY: ${MAXUN_ENCRYPTION_KEY:?run ./databench setup}
@@ -169,13 +179,13 @@ services:
       MINIO_PORT: "9000"
       MINIO_ACCESS_KEY: minio
       MINIO_SECRET_KEY: ${MAXUN_MINIO_PASSWORD}
-      MINIO_PUBLIC_URL: http://${DATABENCH_HOST}:9000
+      MINIO_PUBLIC_URL: https://${MAXUN_DOMAIN}/files
       BROWSER_WS_HOST: browser
       BROWSER_WS_PORT: "3001"
       BROWSER_HEALTH_PORT: "3002"
       BROWSER_SERVICE_TOKEN: ${MAXUN_BROWSER_TOKEN}
       WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-1}
-      MAXUN_TELEMETRY: ${MAXUN_TELEMETRY:-true}
+      MAXUN_TELEMETRY: ${MAXUN_TELEMETRY:-false}
       CI: "true"
       CONTAINER: "true"
     healthcheck:
@@ -196,18 +206,20 @@ services:
 
   frontend:
     <<: *defaults
+    networks: [maxun]
     image: getmaxun/maxun-frontend:${MAXUN_FRONTEND_TAG:-latest}
-    ports:
-      - "5173:5173"
     environment:
       FRONTEND_PORT: "5173"
-      PUBLIC_URL: http://${DATABENCH_HOST}:5173
-      BACKEND_URL: http://${DATABENCH_HOST}:8080
-      VITE_BACKEND_URL: http://${DATABENCH_HOST}:8080
+      PUBLIC_URL: https://${MAXUN_DOMAIN}
+      BACKEND_URL: https://${MAXUN_DOMAIN}
+      VITE_BACKEND_URL: https://${MAXUN_DOMAIN}
     depends_on:
       - backend
 
+# Grist and Maxun can't reach each other or the login's own data. Only the
+# gateway is on every network.
 networks:
   edge:
+  login:
   grist:
-  # Everything of Maxun stays on the default network, apart from Grist
+  maxun:
