@@ -170,6 +170,7 @@ len(Listings_raw_history.lookupRecords(record=$id, field="price"))
 | `HTTP 404` from Grist | Wrong `target_doc` or control document ID |
 | Duplicate rows | The `match_on` value changes between runs, e.g. tracking codes in the URL. Match on an ad ID instead |
 | Maxun crashes or restarts during a scrape | Probably out of memory. Check `docker stats`, keep `WORKER_CONCURRENCY` at 1, or give the VM more RAM |
+| **Start recording** only brings you back to the robots list | Your browser blocked the recorder's tab. Allow pop-ups for Maxun's domain and try again |
 | Can't log in to Maxun | The address in your browser isn't `MAXUN_DOMAIN` from `.env`. Correct it and run `databench setup` |
 
 ## 4. Limits to know about
