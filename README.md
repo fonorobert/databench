@@ -46,7 +46,7 @@ It then creates the `Research hub` document with its `Sync` table, and turns on 
 
 Keep `Research hub` for the `Sync` table, and make a separate Grist document for each project. Data you want to link with formulas has to be in the same document, so put several robots into one document if they belong together, each with its own table.
 
-1. **In Maxun,** create a robot that captures a list, including each item's link as `url`. Run it once, then schedule it.
+1. **In Maxun,** create a robot that captures a list, including each item's link as `url`. The recorder opens in a new tab, so allow pop-ups for Maxun's domain in your browser first. Run the robot once, then schedule it.
 2. **In Grist,** create a document for the project and copy its document ID from the document's settings.
 3. **On the VM,** run `databench sync --robots` to see your robots' IDs.
 4. **In `Research hub`,** add a row to `Sync`:
