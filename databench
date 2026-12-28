@@ -245,10 +245,6 @@ EOF
     apt-get update -qq
     apt-get install -yqq docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin >/dev/null
   fi
-  if [ "$(uname -m)" = x86_64 ] && [[ $(< /proc/cpuinfo) != *xsave* ]]; then
-    warn "This VM's CPU type lacks XSAVE, so Grist's formula sandbox won't work.
-             Set the CPU type to \"host\" in your VM software"
-  fi
   docker compose version >/dev/null 2>&1 ||
     die "Docker is installed without Compose v2. Install docker-compose-plugin (or docker-compose-v2 on Ubuntu's own Docker)"
   docker info >/dev/null 2>&1 || systemctl enable --now --quiet docker
@@ -291,6 +287,32 @@ start_services() {
       warn "Cloudflare's tunnel doesn't accept CLOUDFLARE_TUNNEL_TOKEN. Correct it in .env and run: databench setup"
     fi
   fi
+}
+
+# Runs a formula engine the way Grist does, and prints an error if that fails
+sandbox_error() {
+  local output
+  # shellcheck disable=SC2016
+  output=$(compose exec -T -u grist -e NODE_PATH=_build:_build/ext:_build/stubs:ext/node_modules grist node -e '
+    require("app/server/lib/NSandbox").testSandboxFlavor(process.env.GRIST_SANDBOX_FLAVOR).then(info => {
+      console.log(info.functional && info.effective ? "SANDBOX OK" : "SANDBOX FAILED " + info.error);
+      process.exit();
+    })' </dev/null 2>/dev/null) || true
+  [[ $output = *"SANDBOX OK"* ]] || printf '%s' "${output:-the test could not run}"
+}
+
+check_sandbox() {
+  local error
+  say "Testing Grist's formula sandbox"
+  error=$(sandbox_error)
+  if [ -n "$error" ] && [ "$(get GRIST_SANDBOX_FLAVOR)" != pyodide ]; then
+    info "gVisor doesn't work on this VM, so switching to Pyodide. Documents open a bit slower with it."
+    put GRIST_SANDBOX_FLAVOR pyodide
+    start_services
+    error=$(sandbox_error)
+  fi
+  [ -z "$error" ] || die "Grist can't run formulas on this VM: $error"
+  info "It works"
 }
 
 install_sync() {
@@ -351,6 +373,7 @@ cmd_setup() {
   prepare_env
   check_ports
   start_services
+  check_sandbox
   install_sync
   if ! connected; then
     if interactive; then
@@ -361,6 +384,7 @@ cmd_setup() {
     fi
     return
   fi
+  run_sync --init | sed 's/^/    /'   # adds columns that a newer version needs
   say "Everything is set up"
   show_urls
 }
@@ -497,13 +521,41 @@ os.replace(path + ".new", path)
 EOF
 }
 
+choose_password() {  # choose_password EMAIL; sets NEW_PASSWORD and GENERATED
+  local again
+  GENERATED=0
+  while interactive; do
+    IFS= read -rsp "    Password for $1, at least 12 characters (it stays hidden), or press Enter to generate one: " NEW_PASSWORD || die "Cancelled"
+    echo
+    [ -n "$NEW_PASSWORD" ] || break
+    if [ ${#NEW_PASSWORD} -lt 12 ]; then info "That's too short."; continue; fi
+    IFS= read -rsp "    The same password again: " again || die "Cancelled"
+    echo
+    [ "$NEW_PASSWORD" != "$again" ] || return 0
+    info "Those weren't the same. Try again."
+  done
+  NEW_PASSWORD=$(python3 -c 'import secrets, string; print("".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(20)))')
+  GENERATED=1
+}
+
+# Reads the password from stdin, so it never shows up in the process list
+hash_password() {
+  # shellcheck disable=SC2016
+  python3 -c '
+import base64, hashlib, os, sys
+salt = os.urandom(16)
+key = hashlib.scrypt(sys.stdin.buffer.read(), salt=salt, n=2**16, r=8, p=1, maxmem=2**27, dklen=32)
+b64 = lambda raw: base64.b64encode(raw).decode().rstrip("=")
+print(f"$scrypt$ln=16,r=8,p=1${b64(salt)}${b64(key)}")'
+}
+
 # Authelia keeps sessions in memory. The gateway holds open documents' connections
 end_sessions() { compose restart authelia gateway >/dev/null 2>&1; }
 
 cmd_user() {
   need_root user "$@"
   [ -f "$ENV_FILE" ] || die "Run this first: ./databench setup"
-  local action=${1:-list} email=${2:-} name output code
+  local action=${1:-list} email=${2:-} name hash code
   email=${email,,}
   case $action in
     list) say "People who can sign in to Grist"; users_file list; return ;;
@@ -529,11 +581,8 @@ cmd_user() {
     return
   fi
 
-  output=$(compose run --rm --no-deps -T authelia authelia crypto hash generate argon2 --random --random.length 20 </dev/null 2>/dev/null) ||
-    die "Couldn't create a password"
-  local password hash
-  password=$(sed -n 's/^Random Password: //p' <<< "$output") hash=$(sed -n 's/^Digest: //p' <<< "$output")
-  [ -n "$password" ] && [ -n "$hash" ] || die "Couldn't create a password"
+  choose_password "$email"
+  hash=$(printf '%s' "$NEW_PASSWORD" | hash_password)
   if [ "$action" = add ]; then
     name=${*:3}
     users_file set "$email" "$hash" "${name:-${email%%@*}}"
@@ -545,8 +594,12 @@ cmd_user() {
   fi
   info "Address:  https://$(get GRIST_DOMAIN)"
   info "Email:    $email"
-  info "Password: $password"
-  info "This password isn't shown again."
+  if [ "$GENERATED" = 1 ]; then
+    info "Password: $NEW_PASSWORD"
+    info "This password isn't shown again."
+  else
+    info "Password: the one you typed"
+  fi
 }
 
 # ---------- Daily use ----------

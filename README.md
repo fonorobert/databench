@@ -27,7 +27,7 @@ cd databench
 ./databench setup
 ```
 
-It asks for the VM's address, the two domains, your email, and a few choices such as two-step login and where to keep data. Then it installs Docker if needed, generates the secrets, and starts everything. **Save the password it shows:** it appears only once.
+It asks for the VM's address, the two domains, your email, and a few choices such as two-step login and where to keep data. Then it installs Docker if needed, generates the secrets, and starts everything. You can type your own password or let it generate one. **Save a generated password:** it appears only once.
 
 **2. Point your domains at it,** in one of the two ways under [Making it reachable](#making-it-reachable).
 
@@ -89,7 +89,7 @@ Between your proxy and the VM, traffic is plain HTTP. If you don't trust that pa
 databench user add friend@example.com Their Name
 ```
 
-This prints a password to pass on. Then share a document or workspace with the same email address in Grist. Friends see only what you share with them, and can create documents of their own. They can't open Maxun, which only lets in the email you gave at setup.
+It asks for a password, or generates one if you press Enter. Pass it on, then share a document or workspace with the same email address in Grist. Friends see only what you share with them, and can create documents of their own. They can't open Maxun, which only lets in the email you gave at setup.
 
 | Command | What it does |
 |---|---|

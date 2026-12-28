@@ -90,7 +90,9 @@ services:
       GRIST_IGNORE_SESSION: "true"
       GRIST_FORCE_LOGIN: "true"
       # Formulas are Python code, so keep other people's away from the server
-      GRIST_SANDBOX_FLAVOR: gvisor
+      # "sandboxed" is gVisor without its startup snapshot, which some VMs can't
+      # restore. Setup switches to pyodide where gVisor doesn't work at all.
+      GRIST_SANDBOX_FLAVOR: ${GRIST_SANDBOX_FLAVOR:-sandboxed}
     networks: [grist]
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://localhost:8484/status"]
