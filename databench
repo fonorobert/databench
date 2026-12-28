@@ -77,14 +77,60 @@ ask() {  # ask KEY QUESTION [DEFAULT]
   put "$1" "$answer"
 }
 
+path_problem() {  # path_problem PATH; prints why it can't be used, or nothing
+  if ! [[ $1 =~ ^(/[A-Za-z0-9._@+-]+)+$ ]] || [[ $1/ = */../* || $1/ = */./* ]]; then
+    echo "Use a full path such as /mnt/disk/databench, without spaces"
+  elif [ -e "$1" ] && [ ! -d "$1" ]; then
+    echo "$1 is a file, not a folder"
+  fi
+}
+
+data_problem() {  # as path_problem, for the data folder, which has to be databench's own
+  local problem; problem=$(path_problem "$1")
+  if [ -z "$problem" ] && [ -d "$1" ] && [ ! -d "$1/authelia" ] &&
+     [ -n "$(find "$1" -mindepth 1 -maxdepth 1 ! -name lost+found -print -quit)" ]; then
+    problem="$1 already has other files in it. Use a folder of its own, such as $1/databench"
+  fi
+  printf '%s' "$problem"
+}
+
+ask_path() {  # ask_path KEY QUESTION DEFAULT CHECK_FUNCTION
+  local answer problem
+  while true; do
+    read -rp "    $2 [$3]: " answer || die "Cancelled"
+    answer=${answer:-$3}
+    [ "$answer" = / ] || answer=${answer%/}
+    problem=$("$4" "$answer")
+    [ -n "$problem" ] || break
+    info "$problem."
+  done
+  put "$1" "$answer"
+}
+
+choose_folders() {
+  local data=/var/lib/databench backup=/var/backups/databench answer problem
+  # Only ask before the first start, and only if .env doesn't say
+  if interactive && [ -z "$(get DATA_DIR)$(get BACKUP_DIR)" ] && [ ! -d "$data/postgres" ]; then
+    info "Data will be kept in $data, and backups in $backup."
+    read -rp "    Is that OK? [Y/n] " answer || die "Cancelled"
+    if [[ $answer = [nN]* ]]; then
+      ask_path DATA_DIR "Folder for data" "$data" data_problem
+      ask_path BACKUP_DIR "Folder for backups" "$backup" path_problem
+    fi
+  fi
+  data=$(get DATA_DIR "$data") backup=$(get BACKUP_DIR "$backup")
+  problem=$(data_problem "$data"); [ -z "$problem" ] || die "DATA_DIR: $problem"
+  problem=$(path_problem "$backup"); [ -z "$problem" ] || die "BACKUP_DIR: $problem"
+  # Secrets for data that already exists can't be made up again
+  if [ -d "$data/postgres" ] && [ -z "$(get MAXUN_DB_PASSWORD)" ]; then
+    die "There is existing data in $data, but .env doesn't have its secrets.
+Put the old .env back, or move that folder away to start from scratch"
+  fi
+}
+
 prepare_env() {
   say "Checking settings in $ENV_FILE"
   if [ ! -f "$ENV_FILE" ]; then
-    # Secrets for data that already exists can't be made up again
-    if [ -d "$(get DATA_DIR /var/lib/databench)/postgres" ]; then
-      die "There is existing data in /var/lib/databench but no .env with its secrets.
-Put the old .env back, or move that folder away to start from scratch"
-    fi
     install -m 600 "$REPO/.env.example" "$ENV_FILE"
     info "Created .env"
   fi
@@ -107,6 +153,8 @@ Put the old .env back, or move that folder away to start from scratch"
   valid_email "$(get GRIST_EMAIL)" || die "GRIST_EMAIL must be a lower case email address"
   [[ $(get LOGIN_POLICY one_factor) =~ ^(one|two)_factor$ ]] || die "LOGIN_POLICY must be one_factor or two_factor"
   [ -z "$(get SMTP_ADDRESS)" ] || [ -n "$(get SMTP_SENDER)" ] || die "SMTP_SENDER is empty. Set it to the address to send from"
+
+  choose_folders
 
   for key in GRIST_SESSION_SECRET AUTHELIA_SESSION_SECRET AUTHELIA_STORAGE_KEY AUTHELIA_JWT_SECRET \
              MAXUN_JWT_SECRET MAXUN_SESSION_SECRET MAXUN_ENCRYPTION_KEY \
@@ -523,7 +571,8 @@ cmd_backup() {
   keep=$(get BACKUP_KEEP 5)
   [[ $keep =~ ^[1-9][0-9]*$ ]] || die "BACKUP_KEEP must be 1 or more"
   BACKUP_FILE=$dir/databench-$(date +%Y%m%d-%H%M%S).tar.gz
-  install -d -m 700 "$dir" "$data/.meta"
+  [ -d "$dir" ] || install -d -m 700 "$dir"   # leave an existing folder's permissions alone
+  install -d -m 700 "$data/.meta"
   install -m 600 "$ENV_FILE" "$data/.meta/env"
   running_versions > "$data/.meta/versions"
 

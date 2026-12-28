@@ -30,7 +30,7 @@ cd databench
 ./databench setup
 ```
 
-It asks for the VM's address, Grist's domain and your email, then installs Docker, generates the secrets, and starts everything. **Save the Grist password it shows:** it appears only once.
+It asks for the VM's address, Grist's domain, your email, and where to keep data and backups. Then it installs Docker if needed, generates the secrets, and starts everything. **Save the Grist password it shows:** it appears only once.
 
 **2. Point your domain at it,** in one of the two ways under [Making Grist reachable](#making-grist-reachable).
 
@@ -129,11 +129,11 @@ To stay on one version, set its tag in `.env`, e.g. `GRIST_TAG=1.7.23`.
 
 **If an upgrade goes wrong,** run the `databench restore` command it printed. This brings back the old data and the old versions, and pins those versions in `.env`. Remove the `*_TAG` lines there when you want to upgrade again.
 
-A restore keeps the data it replaced in `/var/lib/databench/before-restore-<time>`. Delete that folder once you no longer need it.
+A restore keeps the data it replaced in a `before-restore-<time>` folder inside the data folder. Delete that folder once you no longer need it.
 
 ## Backups and moving to a new VM
 
-`databench backup` stops the services for a moment and writes a file to `/var/backups/databench`. The newest five are kept. They're on the same disk as the data, so copy them elsewhere too. **Each file contains your secrets and API keys.**
+`databench backup` stops the services for a moment and writes a file to the backup folder, by default `/var/backups/databench`. The newest five are kept. If that's on the same disk as the data, copy them elsewhere too. **Each file contains your secrets and API keys.**
 
 To move, run `./databench setup` on the new VM, press Enter at the API key prompt, then run `databench restore FILE`. The new VM keeps its own address and domain.
 
@@ -148,5 +148,5 @@ To move, run `./databench setup` on the new VM, press Enter at the API key promp
 | `scripts/maxun2grist.py` | The sync script. Installed to `/usr/local/bin` |
 | `systemd/` | The sync's service and timer |
 | `docs/playbook.md` | How to run a research project, and troubleshooting |
-| `/var/lib/databench` | All data |
-| `/var/backups/databench` | Backups |
+| `/var/lib/databench` | All data, unless you chose another folder |
+| `/var/backups/databench` | Backups, unless you chose another folder |
