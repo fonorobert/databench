@@ -1,0 +1,13 @@
+{
+  "ExtensionSettings": {
+    "jnhgnonknehpejjnehehllkliplmbmhn": {
+      "installation_mode": "force_installed",
+      "update_url": "https://clients2.google.com/service/update2/crx",
+      "toolbar_pin": "force_pinned"
+    }
+  },
+  "DownloadDirectory": "/config/Desktop",
+  "PromptForDownloadLocation": false,
+  "RestoreOnStartup": 1,
+  "BookmarkBarEnabled": false
+}

@@ -1,4 +1,4 @@
-# The only way into Grist and Maxun. Every request must pass Authelia first.
+# The only way into Grist and the web browser. Every request must pass Authelia first.
 # TLS ends at your own reverse proxy or at Cloudflare, so this listens on HTTP.
 # Each site has its own port, so it doesn't matter which Host the proxy sends.
 {
@@ -43,25 +43,12 @@
 	}
 }
 
-# Maxun: web page, backend and stored screenshots under one address
+# Web browser
 :8486 {
 	route {
-		import login {$MAXUN_DOMAIN}
-
-		handle_path /files/* {
-			reverse_proxy minio:9000
-		}
-
-		# /proxy itself is a page, the paths below it belong to the backend
-		@backend path /api /api/* /api-docs /api-docs/* /auth/* /proxy/* /record/* /socket.io/* /storage/* /webhook/* /workflow/*
-		handle @backend {
-			reverse_proxy backend:8080 {
-				import public_address {$MAXUN_DOMAIN}
-			}
-		}
-
-		handle {
-			reverse_proxy frontend:5173
+		import login {$BROWSER_DOMAIN}
+		reverse_proxy web-browser:3000 {
+			import public_address {$BROWSER_DOMAIN}
 		}
 	}
 }

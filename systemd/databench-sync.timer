@@ -1,5 +1,5 @@
 [Unit]
-Description=Scheduled Maxun to Grist sync
+Description=Scheduled sync of scraped files
 
 [Timer]
 # Filled in from SYNC_SCHEDULE in .env by "databench setup"

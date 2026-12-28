@@ -1,6 +1,5 @@
-# Grist, Maxun, and a login in front of both. Settings come from .env, which "./databench setup" manages.
+# Grist, a web browser for scraping, and a login in front of both. Settings come from .env, which "./databench setup" manages.
 # For local changes, use compose.override.yml: it's loaded too, and ignored by git.
-# The Maxun services follow https://github.com/getmaxun/maxun/blob/master/docker-compose.yml
 name: databench
 
 x-defaults: &defaults
@@ -18,17 +17,17 @@ services:
     image: caddy:${CADDY_TAG:-2}
     ports:
       - "8484:8484"   # Grist
-      - "8486:8486"   # Maxun
+      - "8486:8486"   # Web browser
     volumes:
       - ./gateway/Caddyfile:/etc/caddy/Caddyfile:ro
     environment:
       GRIST_DOMAIN: ${GRIST_DOMAIN:?run ./databench setup}
-      MAXUN_DOMAIN: ${MAXUN_DOMAIN:?run ./databench setup}
+      BROWSER_DOMAIN: ${BROWSER_DOMAIN:?run ./databench setup}
     labels: &config-label
       # Recreates the container when a file in gateway/ changes
       databench.config: ${GATEWAY_CONFIG_HASH:-}
-    networks: [edge, login, grist, maxun]
-    depends_on: [authelia, grist, frontend]
+    networks: [edge, login, grist, web]
+    depends_on: [authelia, grist, web-browser]
 
   authelia:
     <<: *defaults
@@ -40,7 +39,7 @@ services:
       X_AUTHELIA_CONFIG: /etc/authelia.yml
       X_AUTHELIA_CONFIG_FILTERS: template
       GRIST_DOMAIN: ${GRIST_DOMAIN}
-      MAXUN_DOMAIN: ${MAXUN_DOMAIN}
+      BROWSER_DOMAIN: ${BROWSER_DOMAIN}
       OWNER: ${GRIST_EMAIL}
       LOGIN_POLICY: ${LOGIN_POLICY:-one_factor}
       SMTP_ADDRESS: ${SMTP_ADDRESS:-}
@@ -56,7 +55,7 @@ services:
     networks: [login]
 
   # Only runs when CLOUDFLARE_TUNNEL_TOKEN is set. It can reach the gateway but
-  # not Grist or Maxun, so a wrong setting at Cloudflare can't skip the login.
+  # not Grist or the browser, so a wrong setting at Cloudflare can't skip the login.
   tunnel:
     <<: *defaults
     image: cloudflare/cloudflared:${CLOUDFLARED_TAG:-latest}
@@ -101,127 +100,42 @@ services:
       retries: 12
       start_period: 30s
 
-  # --- Maxun ---
+  # --- Web browser ---
 
-  postgres:
+  # Chromium with the Web Scraper extension, shown as a web page. It has
+  # no login of its own, so never publish its port.
+  web-browser:
     <<: *defaults
-    networks: [maxun]
-    image: postgres:18
-    environment:
-      POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: ${MAXUN_DB_PASSWORD:?run ./databench setup}
-      POSTGRES_DB: maxun
+    networks: [web]
+    image: lscr.io/linuxserver/chromium:${WEB_BROWSER_TAG:-latest}
     volumes:
-      # Postgres 18+ keeps its data in a versioned subfolder, so mount the parent
-      - ${DATA_DIR:-/var/lib/databench}/postgres:/var/lib/postgresql
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d maxun"]
-      interval: 5s
-      timeout: 5s
-      retries: 12
-
-  minio:
-    <<: *defaults
-    networks: [maxun]
-    image: pgsty/silo:RELEASE.2026-11-12T00-00-00Z
-    command: server /data --console-address :9001
-    volumes:
-      - ${DATA_DIR:-/var/lib/databench}/minio:/data
+      - ${DATA_DIR:-/var/lib/databench}/web-browser:/config
+      - ./web-browser:/etc/chromium/policies/managed:ro
     environment:
-      MINIO_ROOT_USER: minio
-      MINIO_ROOT_PASSWORD: ${MAXUN_MINIO_PASSWORD:?run ./databench setup}
-
-  browser:
-    <<: *defaults
-    networks: [maxun]
-    image: getmaxun/maxun-browser:${MAXUN_BROWSER_TAG:-latest}
-    environment:
-      NODE_ENV: production
-      BROWSER_WS_PORT: "3001"
-      BROWSER_HEALTH_PORT: "3002"
-      BROWSER_WS_HOST: browser
-      BROWSER_SERVICE_TOKEN: ${MAXUN_BROWSER_TOKEN:?run ./databench setup}
-      PLAYWRIGHT_BROWSERS_PATH: /ms-playwright
+      TITLE: Browser
+      # No terminal, sudo or other programs, only the browser and its files
+      HARDEN_DESKTOP: "true"
+      START_DOCKER: "false"
+      RESTART_APP: "true"   # closing the window opens it again
+      SELKIES_FILE_TRANSFERS: upload,download
+      SELKIES_UI_SIDEBAR_SHOW_FILES: "true"
+      SELKIES_AUDIO_ENABLED: "false"
+      NO_GAMEPAD: "true"
+      NO_WEBCAM: "true"
+      SELKIES_ALLOWED_ORIGINS: https://${BROWSER_DOMAIN}
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://localhost:3002/health"]
-      interval: 10s
-      timeout: 5s
-      retries: 6
-      start_period: 20s
-    mem_limit: 2g
-    cpus: 1.5
-    shm_size: 2gb
-    security_opt:
-      - seccomp:unconfined
-    cap_add:
-      - SYS_ADMIN
-
-  backend:
-    <<: *defaults
-    networks: [maxun]
-    image: getmaxun/maxun-backend:${MAXUN_BACKEND_TAG:-latest}
-    ports:
-      - "127.0.0.1:8487:8080"   # for the sync script on this VM only
-    environment:
-      NODE_ENV: production
-      BACKEND_PORT: "8080"
-      BACKEND_URL: http://localhost:8080   # its own calls, which can't pass the login
-      VITE_BACKEND_URL: https://${MAXUN_DOMAIN}
-      PUBLIC_URL: https://${MAXUN_DOMAIN}
-      VITE_PUBLIC_URL: https://${MAXUN_DOMAIN}
-      JWT_SECRET: ${MAXUN_JWT_SECRET:?run ./databench setup}
-      SESSION_SECRET: ${MAXUN_SESSION_SECRET:?run ./databench setup}
-      ENCRYPTION_KEY: ${MAXUN_ENCRYPTION_KEY:?run ./databench setup}
-      DB_HOST: postgres
-      DB_PORT: "5432"
-      DB_NAME: maxun
-      DB_USER: postgres
-      DB_PASSWORD: ${MAXUN_DB_PASSWORD}
-      MINIO_ENDPOINT: minio
-      MINIO_PORT: "9000"
-      MINIO_ACCESS_KEY: minio
-      MINIO_SECRET_KEY: ${MAXUN_MINIO_PASSWORD}
-      MINIO_PUBLIC_URL: https://${MAXUN_DOMAIN}/files
-      BROWSER_WS_HOST: browser
-      BROWSER_WS_PORT: "3001"
-      BROWSER_HEALTH_PORT: "3002"
-      BROWSER_SERVICE_TOKEN: ${MAXUN_BROWSER_TOKEN}
-      WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-1}
-      MAXUN_TELEMETRY: ${MAXUN_TELEMETRY:-false}
-      CI: "true"
-      CONTAINER: "true"
-    healthcheck:
-      # Any HTTP answer means the server is up. The image has no curl.
-      test: ["CMD", "node", "-e", "fetch('http://localhost:8080/').then(()=>process.exit(0),()=>process.exit(1))"]
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://localhost:3000/"]
       interval: 10s
       timeout: 5s
       retries: 12
-      start_period: 60s
-    mem_limit: 6g
-    shm_size: 2gb
-    security_opt:
-      - seccomp:unconfined
-    depends_on:
-      postgres: {condition: service_healthy}
-      minio: {condition: service_started}
-      browser: {condition: service_healthy}
+      start_period: 30s
+    mem_limit: 3g
+    shm_size: 1gb
 
-  frontend:
-    <<: *defaults
-    networks: [maxun]
-    image: getmaxun/maxun-frontend:${MAXUN_FRONTEND_TAG:-latest}
-    environment:
-      FRONTEND_PORT: "5173"
-      PUBLIC_URL: https://${MAXUN_DOMAIN}
-      BACKEND_URL: https://${MAXUN_DOMAIN}
-      VITE_BACKEND_URL: https://${MAXUN_DOMAIN}
-    depends_on:
-      - backend
-
-# Grist and Maxun can't reach each other or the login's own data. Only the
+# Grist and the browser can't reach each other or the login's own data. Only the
 # gateway is on every network.
 networks:
   edge:
   login:
   grist:
-  maxun:
+  web:

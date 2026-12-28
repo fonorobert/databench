@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# databench: set up and look after Grist, Maxun and the sync between them.
+# databench: set up and look after Grist, a web browser for scraping, and the sync between them.
 #
 #   databench setup            install or repair everything, and apply changes to .env
-#   databench connect          enter the API keys and turn on the scheduled sync
-#   databench user add EMAIL [NAME]   let someone sign in to Grist (Maxun is only for you)
+#   databench connect          enter the API key and turn on the scheduled sync
+#   databench user add EMAIL [NAME]   let someone sign in to Grist (the browser is only for you)
 #   databench user list | remove EMAIL | password EMAIL | code
 #   databench update           get the newest version of this repo and apply it
-#   databench upgrade          back up, then update Grist, Maxun and the login
+#   databench upgrade          back up, then update Grist, the browser and the login
 #   databench status           show services, versions and the last sync
-#   databench sync [options]   sync now; options go to maxun2grist.py (try --help)
+#   databench sync [options]   sync now; options go to scrape2grist.py (try --help)
 #   databench logs [service]   follow logs; "logs sync" shows the sync's log
 #   databench backup           save all data, settings and secrets to one file
 #   databench restore FILE     put a backup back
@@ -20,17 +20,15 @@ set -euo pipefail
 SELF=$(readlink -f "${BASH_SOURCE[0]}")
 REPO=$(dirname "$SELF")
 ENV_FILE=$REPO/.env
-SYNC_ENV=/etc/maxun2grist.env
+SYNC_ENV=/etc/databench-sync.env
 # Folders in DATA_DIR that hold data
-DATA_FOLDERS="authelia grist minio postgres"
+DATA_FOLDERS="authelia grist web-browser"
 # Setting, service and default tag of each versioned component, as in compose.yml
 COMPONENTS="GRIST_TAG grist stable
 AUTHELIA_TAG authelia 4
 CADDY_TAG gateway 2
 CLOUDFLARED_TAG tunnel latest
-MAXUN_BACKEND_TAG backend latest
-MAXUN_FRONTEND_TAG frontend latest
-MAXUN_BROWSER_TAG browser latest"
+WEB_BROWSER_TAG web-browser latest"
 
 say()  { printf '\n==> %s\n' "$*"; }
 info() { printf '    %s\n' "$*"; }
@@ -121,14 +119,14 @@ choose_folders() {
   problem=$(data_problem "$data"); [ -z "$problem" ] || die "DATA_DIR: $problem"
   problem=$(path_problem "$backup"); [ -z "$problem" ] || die "BACKUP_DIR: $problem"
   # Secrets for data that already exists can't be made up again
-  if [ -d "$data/postgres" ] && [ -z "$(get MAXUN_DB_PASSWORD)" ]; then
+  if [ -f "$data/authelia/db.sqlite3" ] && [ -z "$(get AUTHELIA_STORAGE_KEY)" ]; then
     die "There is existing data in $data, but .env doesn't have its secrets.
 Put the old .env back, or move that folder away to start from scratch"
   fi
 }
 
 # Optional settings are only asked for before the first start
-first_setup() { interactive && [ ! -d "$(get DATA_DIR /var/lib/databench)/postgres" ]; }
+first_setup() { interactive && [ ! -d "$(get DATA_DIR /var/lib/databench)/grist" ]; }
 
 yes_no() {  # yes_no QUESTION DEFAULT(y|n)
   local answer hint="y/N"
@@ -151,10 +149,6 @@ choose_options() {
       info "That doesn't look like a token. Paste only the token, not the whole command."
     done
     [ -z "$token" ] || put CLOUDFLARE_TUNNEL_TOKEN "$token"
-  fi
-  if [ -z "$(get MAXUN_TELEMETRY)" ]; then
-    if yes_no "Send usage statistics, including your email, to Maxun's makers?" n
-    then put MAXUN_TELEMETRY true; else put MAXUN_TELEMETRY false; fi
   fi
 }
 
@@ -183,21 +177,23 @@ prepare_env() {
   [ -n "$(get DATABENCH_HOST)" ] || ask DATABENCH_HOST "This VM's address on your network" "$address"
   [[ $(get DATABENCH_HOST) =~ ^[A-Za-z0-9.-]+$ ]] || die "DATABENCH_HOST must be only an IP or hostname, without http:// or a port"
   ask_domain GRIST_DOMAIN Grist grist.example.com
-  ask_domain MAXUN_DOMAIN Maxun "maxun.$(get GRIST_DOMAIN | cut -d. -f2-)"
-  if [[ .$(get GRIST_DOMAIN) = *.$(get MAXUN_DOMAIN) || .$(get MAXUN_DOMAIN) = *.$(get GRIST_DOMAIN) ]]; then
-    die "GRIST_DOMAIN and MAXUN_DOMAIN must differ, and one can't be part of the other"
+  if [ -z "$(get BROWSER_DOMAIN)" ] && [ -n "$(get MAXUN_DOMAIN)" ]; then
+    put BROWSER_DOMAIN "$(get MAXUN_DOMAIN)"
+    info "The web browser takes over Maxun's domain, $(get MAXUN_DOMAIN)"
   fi
+  ask_domain BROWSER_DOMAIN "the web browser" "browser.$(get GRIST_DOMAIN | cut -d. -f2-)"
   [ -n "$(get GRIST_EMAIL)" ] || ask GRIST_EMAIL "Your email, to sign in"
   valid_email "$(get GRIST_EMAIL)" || die "GRIST_EMAIL must be a lower case email address"
   [[ $(get LOGIN_POLICY one_factor) =~ ^(one|two)_factor$ ]] || die "LOGIN_POLICY must be one_factor or two_factor"
   [ -z "$(get SMTP_ADDRESS)" ] || [ -n "$(get SMTP_SENDER)" ] || die "SMTP_SENDER is empty. Set it to the address to send from"
 
   if first_setup; then choose_options; fi
+  if [[ .$(get GRIST_DOMAIN) = *.$(get BROWSER_DOMAIN) || .$(get BROWSER_DOMAIN) = *.$(get GRIST_DOMAIN) ]]; then
+    die "GRIST_DOMAIN and BROWSER_DOMAIN must differ, and one can't be part of the other"
+  fi
   choose_folders
 
-  for key in GRIST_SESSION_SECRET AUTHELIA_SESSION_SECRET AUTHELIA_STORAGE_KEY AUTHELIA_JWT_SECRET \
-             MAXUN_JWT_SECRET MAXUN_SESSION_SECRET MAXUN_ENCRYPTION_KEY \
-             MAXUN_DB_PASSWORD MAXUN_MINIO_PASSWORD MAXUN_BROWSER_TOKEN; do
+  for key in GRIST_SESSION_SECRET AUTHELIA_SESSION_SECRET AUTHELIA_STORAGE_KEY AUTHELIA_JWT_SECRET; do
     [ -n "$(get "$key")" ] || { put "$key" "$(openssl rand -hex 32)"; info "Generated $key"; }
   done
   while IFS='=' read -r key value; do
@@ -259,7 +255,7 @@ compose() {
 
 check_ports() {
   local port name used=0
-  for port in 8484 8485 8486 8487; do
+  for port in 8484 8485 8486; do
     [ -n "$(ss -Hltn "sport = :$port")" ] || continue
     [ -z "$(docker ps -q --filter label=com.docker.compose.project=databench --filter "publish=$port")" ] || continue
     name=$(ss -Hltnp "sport = :$port" | sed -n 's/.*users:(("\([^"]*\)".*/\1/p' | sort -u | paste -sd ' ')
@@ -270,7 +266,7 @@ check_ports() {
 }
 
 start_services() {
-  say "Starting Grist and Maxun"
+  say "Starting Grist and the web browser"
   local data; data=$(get DATA_DIR /var/lib/databench)
   [ -d "$data" ] || info "The first time downloads about 2 GB, so this can take a while."
   install -d -m 700 "$data" "$data/authelia"
@@ -317,10 +313,8 @@ check_sandbox() {
 
 install_sync() {
   say "Installing the sync"
-  install -m 755 "$REPO/scripts/maxun2grist.py" /usr/local/bin/maxun2grist.py
+  install -m 755 "$REPO/scripts/scrape2grist.py" /usr/local/bin/scrape2grist.py
   ln -sfn "$SELF" /usr/local/bin/databench
-  printf '#!/bin/sh\nexec databench sync "$@"\n' > /usr/local/bin/m2g
-  chmod 755 /usr/local/bin/m2g
 
   local tmp; tmp=$(mktemp)
   cat > "$tmp" <<EOF
@@ -328,16 +322,14 @@ install_sync() {
 GRIST_URL=http://localhost:8485
 GRIST_API_KEY=$(get GRIST_API_KEY)
 GRIST_CONTROL_DOC=$(get GRIST_CONTROL_DOC)
-MAXUN_URL=http://localhost:8487
-MAXUN_API_KEY=$(get MAXUN_API_KEY)
 EOF
   install -m 600 "$tmp" "$SYNC_ENV"
   rm -f "$tmp"
 
-  local schedule; schedule=$(get SYNC_SCHEDULE '*:20')
+  local schedule; schedule=$(get SYNC_SCHEDULE '*:0/5')
   systemd-analyze calendar "$schedule" >/dev/null 2>&1 || die "SYNC_SCHEDULE '$schedule' isn't a valid systemd time"
-  install -m 644 "$REPO/systemd/maxun2grist.service" /etc/systemd/system/
-  sed "s|@SYNC_SCHEDULE@|$schedule|" "$REPO/systemd/maxun2grist.timer" > /etc/systemd/system/maxun2grist.timer
+  sed "s|@DATA_DIR@|$(get DATA_DIR /var/lib/databench)|" "$REPO/systemd/databench-sync.service" > /etc/systemd/system/databench-sync.service
+  sed "s|@SYNC_SCHEDULE@|$schedule|" "$REPO/systemd/databench-sync.timer" > /etc/systemd/system/databench-sync.timer
 
   local backup; backup=$(get BACKUP_SCHEDULE '*-*-* 03:40')
   sed "s|@REPO@|$REPO|" "$REPO/systemd/databench-backup.service" > /etc/systemd/system/databench-backup.service
@@ -355,15 +347,30 @@ EOF
     info "Scheduled backup is on ($backup)"
   fi
   if connected; then
-    systemctl enable --quiet maxun2grist.timer
-    systemctl restart maxun2grist.timer
+    systemctl enable --quiet databench-sync.timer
+    systemctl restart databench-sync.timer
     info "Scheduled sync is on ($schedule)"
   fi
 }
 
 show_urls() {
   info "Grist: https://$(get GRIST_DOMAIN)"
-  info "Maxun: https://$(get MAXUN_DOMAIN)"
+  info "Web browser: https://$(get BROWSER_DOMAIN)"
+}
+
+# databench used Maxun for scraping before. Its data stays, in case you want it back
+remove_maxun() {
+  local data; data=$(get DATA_DIR /var/lib/databench)
+  if [ -e /etc/systemd/system/maxun2grist.service ]; then
+    systemctl disable --quiet --now maxun2grist.timer 2>/dev/null || true
+    rm -f /etc/systemd/system/maxun2grist.{service,timer} /etc/maxun2grist.env /usr/local/bin/{maxun2grist.py,m2g}
+    docker network rm databench_maxun >/dev/null 2>&1 || true
+  fi
+  [ -d "$data/postgres" ] || return 0
+  say "Maxun is no longer part of databench"
+  info "Its data is still in $data/postgres and $data/minio, but no longer in new backups."
+  info "Once you're sure you don't need it, delete those two folders."
+  info "To also free the space of its program files: sudo docker image prune -a"
 }
 
 cmd_setup() {
@@ -373,6 +380,7 @@ cmd_setup() {
   prepare_env
   check_ports
   start_services
+  remove_maxun
   check_sandbox
   install_sync
   if ! connected; then
@@ -389,18 +397,16 @@ cmd_setup() {
   show_urls
 }
 
-# ---------- Connecting Grist and Maxun ----------
+# ---------- Connecting to Grist ----------
 
-connected() { [ -n "$(get GRIST_API_KEY)" ] && [ -n "$(get MAXUN_API_KEY)" ] && [ -n "$(get GRIST_CONTROL_DOC)" ]; }
+connected() { [ -n "$(get GRIST_API_KEY)" ] && [ -n "$(get GRIST_CONTROL_DOC)" ]; }
 
 # The header goes through stdin, so keys never show up in the process list
 grist_api() {  # grist_api KEY PATH [curl options]
   local key=$1 path=$2; shift 2
   printf 'Authorization: Bearer %s' "$key" | curl -fsS -m 30 -H @- "$@" "http://localhost:8485/api/$path"
 }
-maxun_api() { printf 'x-api-key: %s' "$1" | curl -fsS -m 30 -H @- "http://localhost:8487/api/$2"; }
 check_grist() { grist_api "$1" profile/user >/dev/null 2>&1; }
-check_maxun() { maxun_api "$1" robots >/dev/null 2>&1; }
 
 ask_key() {  # ask_key KEY CHECK_FUNCTION
   local value
@@ -448,9 +454,9 @@ print(spaces[0]["id"] if spaces else "", docs[0] if docs else "")' <<< "$spaces"
 cmd_connect() {
   need_root connect "$@"
   [ -f "$ENV_FILE" ] || die "Run this first: ./databench setup"
-  say "Make Grist and Maxun reachable"
+  say "Make Grist and the web browser reachable"
   check_domain "$(get GRIST_DOMAIN)" 8484
-  check_domain "$(get MAXUN_DOMAIN)" 8486
+  check_domain "$(get BROWSER_DOMAIN)" 8486
   say "Connect Grist"
   info "Open https://$(get GRIST_DOMAIN) and sign in as $(get GRIST_EMAIL)."
   if [ "$(get LOGIN_POLICY)" = two_factor ] && [ -z "$(get SMTP_ADDRESS)" ]; then
@@ -459,10 +465,6 @@ cmd_connect() {
   fi
   info "Then: profile menu > Profile Settings > API Key > Create"
   ask_key GRIST_API_KEY check_grist
-  say "Connect Maxun"
-  info "Open https://$(get MAXUN_DOMAIN), sign in the same way, then register an account in Maxun."
-  info "Then: API Key in the menu > generate one"
-  ask_key MAXUN_API_KEY check_maxun
   say "Preparing the Sync table"
   control_doc
   install_sync
@@ -608,7 +610,8 @@ run_sync() (
   set -a
   # shellcheck source=/dev/null
   . "$SYNC_ENV"
-  exec python3 /usr/local/bin/maxun2grist.py "$@"
+  SCRAPES_DIR=$(get DATA_DIR /var/lib/databench)/web-browser/Desktop
+  exec python3 /usr/local/bin/scrape2grist.py "$@"
 )
 
 cmd_sync() {
@@ -624,9 +627,9 @@ cmd_status() {
   compose ps -a --format 'table {{.Service}}\t{{.Status}}\t{{.Image}}'
   say "Sync"
   if connected; then
-    info "Next run:    $(systemctl list-timers --all --no-pager --legend=no maxun2grist.timer | awk '{print $2, $3, $4}')"
-    info "Last result: $(systemctl show -p Result --value maxun2grist.service)"
-    journalctl -u maxun2grist.service -n 5 --no-pager -o cat 2>/dev/null | sed 's/^/    /' || true
+    info "Next run:    $(systemctl list-timers --all --no-pager --legend=no databench-sync.timer | awk '{print $2, $3, $4}')"
+    info "Last result: $(systemctl show -p Result --value databench-sync.service)"
+    journalctl -u databench-sync.service -n 5 --no-pager -o cat 2>/dev/null | sed 's/^/    /' || true
   else
     info "Not connected yet. Run: databench connect"
   fi
@@ -641,7 +644,7 @@ cmd_status() {
 
 cmd_logs() {
   need_root logs "$@"
-  if [ "${1:-}" = sync ]; then exec journalctl -u maxun2grist.service -n 100 -f; fi
+  if [ "${1:-}" = sync ]; then exec journalctl -u databench-sync.service -n 100 -f; fi
   compose logs --tail 100 -f "$@"
 }
 
@@ -698,6 +701,7 @@ running_versions() {
 resume_services() {
   local n
   compose unpause authelia >/dev/null 2>&1 || true
+  compose unpause web-browser >/dev/null 2>&1 || true
   compose start >/dev/null 2>&1 || return 1
   # Docker calls a container unhealthy after a pause, until its next check
   for ((n = 0; n < 30; n++)); do
@@ -705,11 +709,6 @@ resume_services() {
     sleep 1
   done
   return 1
-}
-
-running_robots() {
-  compose exec -T postgres psql -U postgres -d maxun -tAc \
-    "select count(*) from run where status in ('running', 'queued')" 2>/dev/null </dev/null || echo 0
 }
 
 cmd_backup() {
@@ -726,23 +725,18 @@ cmd_backup() {
   install -m 600 "$ENV_FILE" "$data/.meta/env"
   running_versions > "$data/.meta/versions"
 
-  if [ "${1:-}" = --wait ]; then
-    # Let running robots finish, for at most an hour
-    for ((n = 0; n < 60; n++)); do
-      [ "$(running_robots)" != 0 ] || break
-      [ "$n" -gt 0 ] || info "Waiting for running robots to finish"
-      sleep 60
-    done
-  fi
-
-  say "Backing up (Grist and Maxun stop until it's done)"
+  say "Backing up (Grist stops until it's done)"
   # Whatever happens, start the same containers again
   trap 'rm -f "$BACKUP_FILE.part"; resume_services || true' EXIT
-  compose stop grist backend frontend browser postgres minio >/dev/null 2>&1
+  compose stop grist >/dev/null 2>&1
   # Freezing the login instead of stopping it keeps everyone signed in
   compose pause authelia >/dev/null 2>&1 || true
-  # shellcheck disable=SC2086
-  (umask 077; tar -C "$data" -czf "$BACKUP_FILE.part" .meta $DATA_FOLDERS) || die "Backup failed"
+  # Likewise, a scrape in the web browser goes on afterwards
+  compose pause web-browser >/dev/null 2>&1 || true
+  local folder folders=()
+  for folder in $DATA_FOLDERS; do [ ! -d "$data/$folder" ] || folders+=("$folder"); done
+  (umask 077; tar -C "$data" --exclude=web-browser/.cache --exclude='web-browser/.config/chromium/*Cache*' --warning=no-file-ignored \
+    -czf "$BACKUP_FILE.part" .meta "${folders[@]}") || die "Backup failed"
   mv "$BACKUP_FILE.part" "$BACKUP_FILE"
   trap - EXIT
   resume_services || warn "Services didn't start again. Run: databench setup"
@@ -780,13 +774,15 @@ cmd_restore() {
   install -m 600 "$ENV_FILE" "$old/env"
   local folder
   for folder in $DATA_FOLDERS; do
-    mv "$data/$folder" "$old/"
+    # Backups from before the web browser leave its current data alone
+    [ -d "$new/$folder" ] || continue
+    [ ! -d "$data/$folder" ] || mv "$data/$folder" "$old/"
     mv "$new/$folder" "$data/"
   done
 
   # Settings come from the backup, except the ones that describe this VM
   local keep=""
-  for key in DATABENCH_HOST GRIST_DOMAIN MAXUN_DOMAIN DATA_DIR BACKUP_DIR; do
+  for key in DATABENCH_HOST GRIST_DOMAIN BROWSER_DOMAIN DATA_DIR BACKUP_DIR; do
     value=$(get "$key"); [ -z "$value" ] || keep+="$key=$value"$'\n'
   done
   cat "$new/.meta/env" > "$ENV_FILE"

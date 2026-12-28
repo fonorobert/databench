@@ -1,4 +1,4 @@
-# Sign-in for Grist and Maxun. The values in curly brackets come from the environment, see compose.yml.
+# Sign-in for Grist and the web browser. The values in curly brackets come from the environment, see compose.yml.
 # People are managed with "databench user".
 theme: auto
 
@@ -21,10 +21,10 @@ authentication_backend:
 access_control:
   default_policy: deny
   rules:
-    # Everyone added with "databench user" may use Grist, only you may use Maxun
+    # Everyone added with "databench user" may use Grist, only you may use the browser
     - domain: '{{ env "GRIST_DOMAIN" }}'
       policy: '{{ env "LOGIN_POLICY" }}'
-    - domain: '{{ env "MAXUN_DOMAIN" }}'
+    - domain: '{{ env "BROWSER_DOMAIN" }}'
       subject: 'user:{{ env "OWNER" }}'
       policy: '{{ env "LOGIN_POLICY" }}'
 
@@ -35,8 +35,8 @@ session:
   cookies:
     - domain: '{{ env "GRIST_DOMAIN" }}'
       authelia_url: 'https://{{ env "GRIST_DOMAIN" }}/authelia'
-    - domain: '{{ env "MAXUN_DOMAIN" }}'
-      authelia_url: 'https://{{ env "MAXUN_DOMAIN" }}/authelia'
+    - domain: '{{ env "BROWSER_DOMAIN" }}'
+      authelia_url: 'https://{{ env "BROWSER_DOMAIN" }}/authelia'
 
 # Lock an account for a while after repeated wrong passwords
 regulation:
