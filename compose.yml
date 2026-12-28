@@ -120,6 +120,10 @@ services:
       SELKIES_FILE_TRANSFERS: upload,download
       SELKIES_UI_SIDEBAR_SHOW_FILES: "true"
       SELKIES_AUDIO_ENABLED: "false"
+      # Send the picture as images. With the default, H.264 video, an iPad got
+      # stuck on "Waiting for stream". This uses more data, so limit the rate
+      SELKIES_ENCODER: jpeg
+      SELKIES_FRAMERATE: "30"
       NO_GAMEPAD: "true"
       NO_WEBCAM: "true"
       SELKIES_ALLOWED_ORIGINS: https://${BROWSER_DOMAIN}

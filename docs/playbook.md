@@ -185,6 +185,7 @@ len(Listings_raw_history.lookupRecords(record=$id, field="price"))
 | `HTTP 404` from Grist | Wrong `target_doc` or control document ID |
 | Duplicate rows | The `match_on` value changes between runs, e.g. tracking codes in the URL. Match on an ad ID instead |
 | Values from different items end up in one row, or one item in several | Put the values under an **Element** that selects the whole item, see 1.1 |
+| The web browser hangs on "Waiting for stream" | Close all its tabs on your device and open it again. If that doesn't help, add `/?offscreen_worker=false` to its address, which draws the picture in a simpler way |
 | The web browser is stuck or black | Reload the page. If that doesn't help: `databench compose restart web-browser`. This stops a running scrape |
 
 ## 4. Limits to know about

@@ -74,6 +74,7 @@ The [playbook](docs/playbook.md) goes through a whole project: following links s
 
 - **The tab on the left edge** opens a panel with extra keys, the clipboard, and **Files**, where you can download your CSV files to the device.
 - **The button at the bottom right** opens the on-screen keyboard.
+- The picture is sent as images, as an iPad got stuck on video. This can use over 1 MB a second while the page changes, so mind mobile data.
 - On an iPhone, hold it sideways. It's fine for starting or checking a scrape, but tight for setting one up.
 
 ## Coming from the version with Maxun
